@@ -2192,13 +2192,37 @@ def api_mark_applied(job_id):
     # read the feedback, and decided NOT to apply after all had no way to uncheck it).
     body = request.get_json(silent=True) or {}
     applied = bool(body.get('applied', True))
+    applied_at = datetime.now(timezone.utc).isoformat() if applied else None
     data = load_data()
+    matched_job = None
     for job in data['jobs']:
         if job['id'] == job_id:
             job['is_applied'] = applied
-            job['applied_at'] = datetime.now(timezone.utc).isoformat() if applied else None
+            job['applied_at'] = applied_at
+            matched_job = job
             break
     save_data(data)
+
+    # Mirror into the permanent per-application record too (2026-11-16) — this used to only
+    # ever live on the job record above, which cleanup_old_jobs() purges after 30 days, silently
+    # losing the applied status the instant that happens (see list_applications()'s docstring
+    # for how real that bug turned out to be). Best-effort: a job record this fresh should
+    # always have a matching application folder if one was ever generated, but if the folder
+    # genuinely isn't there yet (e.g. this fires before the first save_application_docs() call
+    # somehow), there's nothing to write into.
+    if matched_job:
+        app_id = _application_id(matched_job.get('company_name', ''), matched_job.get('title', ''))
+        entry = _resolve_application_folder(app_id)
+        if entry:
+            sj_path = os.path.join(entry['folder'], 'sections.json')
+            if os.path.isfile(sj_path):
+                with open(sj_path, encoding='utf-8') as f:
+                    sections_data = json.load(f)
+                sections_data['is_applied'] = applied
+                sections_data['applied_at'] = applied_at
+                with open(sj_path, 'w', encoding='utf-8') as f:
+                    json.dump(sections_data, f, indent=2)
+
     return jsonify({'ok': True})
 
 
@@ -4391,6 +4415,16 @@ def _load_application_content(folder: str, date_str: str) -> dict:
             'quality_rating':       saved.get('quality_rating'),
             'additional_instructions': saved.get('additional_instructions', ''),
             'job_description': job_description,
+            # 'is_applied'/'applied_at' (2026-11-16) — permanent copy of the same flag that used
+            # to live ONLY on data['jobs'], which cleanup_old_jobs() purges after 30 days. See
+            # list_applications()'s docstring for why that's the real bug this fixes: most
+            # applications older than a month were silently losing their "applied" status the
+            # instant their underlying job record aged out, with no way to tell "never applied"
+            # apart from "we just lost the record of it." None here (not False) means this
+            # sections.json predates the field entirely — list_applications() falls back to the
+            # job-record join for that specific case, not a hard default either way.
+            'is_applied': saved.get('is_applied'),
+            'applied_at': saved.get('applied_at'),
         }
     with open(os.path.join(folder, 'Cover Letter.txt'), encoding='utf-8') as f:
         cover_letter = f.read()
@@ -4400,6 +4434,7 @@ def _load_application_content(folder: str, date_str: str) -> dict:
         'generation_model': '', 'audit_model': '',
         'audit_total_rules': None, 'audit_violated_count': None, 'quality_rating': None,
         'additional_instructions': '', 'job_description': job_description,
+        'is_applied': None, 'applied_at': None,
     }
 
 
@@ -4470,10 +4505,21 @@ def list_applications() -> list:
     docs at all" already uses to move a job from Jobs to Applications in the first place.
 
     Best-effort joins back to a live data['jobs'] record (via _jobs_by_safe_name()) for
-    job_id/url/is_applied/fit_rating — these come back empty/None once the underlying job record
-    has been purged, which this list is specifically designed to survive. Scale: generation is
-    manual and deliberate (a real Claude cost), so this is realistically tens of entries, not
-    thousands — a full directory walk per request is fine.
+    job_id/url/fit_rating — these come back empty/None once the underlying job record has been
+    purged, which this list is specifically designed to survive.
+
+    is_applied is the one exception (2026-11-16, real bug found via the Applications tab
+    silently missing the "applied" badge on most older applications): it used to ALSO come only
+    from the job-record join, meaning it was lost the instant a job aged out — a real, confirmed
+    pattern across the actual data (every single application without a live job_id was showing
+    is_applied: False, 100% correlated with having no job record left, not with whether the user
+    had actually applied). content['is_applied'] (sections.json's own permanent copy, see
+    _load_application_content()) is checked FIRST now; the job-record join is only a fallback
+    for applications generated before this field existed at all (content['is_applied'] is None,
+    not False, in that specific case — see that function's docstring).
+
+    Scale: generation is manual and deliberate (a real Claude cost), so this is realistically
+    tens of entries, not thousands — a full directory walk per request is fine.
     """
     data = load_data()
     jobs_by_safe_name = _jobs_by_safe_name(data)
@@ -4486,6 +4532,9 @@ def list_applications() -> list:
         key = (entry['company_dir'], entry['title_dir'])
         content = _load_application_content(folder, date_str)
         matched_job = jobs_by_safe_name.get(key)
+        is_applied = content['is_applied']
+        if is_applied is None:
+            is_applied = matched_job.get('is_applied', False) if matched_job else False
         results.append({
             'id':             _application_id(*key),
             'company_name':   matched_job.get('company_name') if matched_job else entry['company_dir'],
@@ -4497,7 +4546,7 @@ def list_applications() -> list:
             'has_feedback':   bool(content['feedback']),
             'job_id':         matched_job.get('id') if matched_job else None,
             'url':            matched_job.get('url', '') if matched_job else '',
-            'is_applied':     matched_job.get('is_applied', False) if matched_job else False,
+            'is_applied':     bool(is_applied),
             'fit_rating':     matched_job.get('fit_rating') if matched_job else None,
             'fit_reasoning':  matched_job.get('fit_reasoning', '') if matched_job else '',
         })
@@ -5791,6 +5840,15 @@ def save_application_docs(job: dict, docs: dict, job_description: str = '', sett
             'todo_matching':      todo_changes.get('usage', {}),
         },
         'additional_instructions': additional_instructions.strip(),
+        # Permanent copy of the applied flag (2026-11-16) — see list_applications()'s docstring
+        # for the real bug this fixes (is_applied was job-record-only, so it was silently lost
+        # once cleanup_old_jobs() purged the job after 30 days). Read off `job` rather than
+        # hardcoded True here, since callers set job['is_applied'] before calling this (both
+        # api_generate_application() and api_generate_adhoc()'s synthetic_job already do), so
+        # this is always writing whatever's actually true at generation time, not a second,
+        # independent default that could drift from the job record's own value.
+        'is_applied': job.get('is_applied', True),
+        'applied_at': job.get('applied_at'),
     }
     sj_path = os.path.join(output_dir, 'sections.json')
     with open(sj_path, 'w', encoding='utf-8') as f:
@@ -6136,18 +6194,23 @@ def api_generate_application(job_id):
                                             additional_instructions=additional_instructions,
                                             audit_model_key=audit_model_key)
 
-        # 4. Save files (mutates job['token_usage'] in place — see save_application_docs() —
-        # so this needs its own save; nothing else in this route previously persisted job state)
-        file_paths = save_application_docs(job, result, job_description, settings,
-                                            additional_instructions=additional_instructions)
-
         # Defaults to applied (2026-10-13, user-specified: "I apply to most after generating
         # documents") — generate-adhoc already defaulted this to True; a tracked job's record
         # is created earlier during ingestion with is_applied: False (correct at that point,
         # nothing's been generated yet), and nothing ever flipped it afterward. The rare case of
         # generating without actually applying is now the one requiring a manual action
         # (unchecking it on the Application detail page), not the common case.
+        #
+        # Set BEFORE save_application_docs() now (2026-11-16, was after) — that function reads
+        # job['is_applied'] to write its own permanent copy into sections.json (see that
+        # function's docstring), so it needs the real value at write time, not whatever was true
+        # before this generation.
         job['is_applied'] = True
+
+        # 4. Save files (mutates job['token_usage'] in place — see save_application_docs() —
+        # so this needs its own save; nothing else in this route previously persisted job state)
+        file_paths = save_application_docs(job, result, job_description, settings,
+                                            additional_instructions=additional_instructions)
 
         _log_audit_result(data, job, result)
         save_data(data)
