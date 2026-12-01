@@ -1085,7 +1085,7 @@
       <textarea id="practice-answer-input" rows="8" style="min-height:160px;font-size:13px;font-family:var(--font);width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;color:var(--text);line-height:1.55;padding:12px;resize:vertical" placeholder="Type your answer, or click Dictate and speak it out loud…"></textarea>
 
       <div style="display:flex;gap:10px;align-items:center;margin:12px 0 20px">
-        <button id="practice-dictate-btn" class="btn btn-ghost" onclick="togglePracticeDictation()">🎤 Dictate</button>
+        <button id="practice-dictate-btn" class="btn btn-ghost" onclick="toggleDictation('practice-answer-input', this)">🎤 Dictate</button>
         <button class="btn btn-ghost" onclick="clearPracticeAnswer()">Clear</button>
         <button class="btn btn-primary" onclick="submitPracticeAnswer()">Get Feedback</button>
         <span id="practice-submit-status" style="font-size:12px;color:var(--muted)"></span>
@@ -1935,9 +1935,6 @@ function renderInterviewsList() {
 
 let _practiceQuestions = { generic: [], job_specific: [] };
 let _practiceCurrentQuestion = null; // { question, outline, ... } or null
-let _practiceRecognition = null;
-let _practiceRecognizing = false;
-let _practiceAnswerBaseText = ''; // textarea content at the moment dictation started
 
 async function loadInterviewPractice() {
   const data = await api('/api/interview-practice/questions').catch(() => ({ generic: [], job_specific: [] }));
@@ -2014,50 +2011,85 @@ function clearPracticeAnswer() {
   document.getElementById('practice-feedback').innerHTML = '';
 }
 
-function togglePracticeDictation() {
+// Generalized dictation (2026-12-01) — was Practice-page-specific (one hardcoded textarea, one
+// global recognition instance), now shared with the Interview detail page's per-question answer
+// boxes, where several dictate buttons can exist on screen at once. Only one recognition session
+// ever runs at a time (a person can only speak into one field anyway) — starting dictation on a
+// different field stops whichever one was already running first.
+let _activeDictation = null; // { recognition, textareaId, btn } or null
+
+function toggleDictation(textareaId, btn) {
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const btn = document.getElementById('practice-dictate-btn');
   if (!SpeechRecognition) {
     alert("Your browser doesn't support speech recognition — try Chrome, or just type your answer.");
     return;
   }
 
-  if (_practiceRecognizing) {
-    _practiceRecognition.stop();
-    return;
+  if (_activeDictation) {
+    const sameField = _activeDictation.textareaId === textareaId;
+    _activeDictation.recognition.stop(); // onend() below resets that button and clears _activeDictation
+    if (sameField) return; // just toggling this same field off
   }
 
-  const input = document.getElementById('practice-answer-input');
-  _practiceAnswerBaseText = input.value ? input.value.trim() + ' ' : '';
+  const input = document.getElementById(textareaId);
+  const baseText = input.value ? input.value.trim() + ' ' : '';
 
-  _practiceRecognition = new SpeechRecognition();
-  _practiceRecognition.continuous = true;
-  _practiceRecognition.interimResults = true;
-  _practiceRecognition.lang = 'en-US';
+  const recognition = new SpeechRecognition();
+  recognition.continuous = true;
+  recognition.interimResults = true;
+  recognition.lang = 'en-US';
 
   let finalTranscript = '';
-  _practiceRecognition.onresult = (event) => {
+  recognition.onresult = (event) => {
     let interim = '';
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const transcript = event.results[i][0].transcript;
       if (event.results[i].isFinal) finalTranscript += transcript + ' ';
       else interim += transcript;
     }
-    input.value = _practiceAnswerBaseText + finalTranscript + interim;
+    input.value = baseText + finalTranscript + interim;
   };
-  _practiceRecognition.onerror = (event) => {
+  recognition.onerror = (event) => {
     console.error('Speech recognition error:', event.error);
   };
-  _practiceRecognition.onend = () => {
-    _practiceRecognizing = false;
+  recognition.onend = () => {
     btn.textContent = '🎤 Dictate';
     btn.classList.remove('btn-primary');
+    // Only clear the shared pointer if it's still us — if a different field's dictation already
+    // started (which stops this one first), that newer one already overwrote _activeDictation,
+    // and this stale onend firing a moment later must not clear it out from under it.
+    if (_activeDictation && _activeDictation.textareaId === textareaId) _activeDictation = null;
   };
 
-  _practiceRecognition.start();
-  _practiceRecognizing = true;
+  recognition.start();
+  _activeDictation = { recognition, textareaId, btn };
   btn.textContent = '⏹ Stop';
   btn.classList.add('btn-primary');
+}
+
+// Shared by the standalone Practice page and the Interview detail page's per-question answers
+// (2026-12-01) — both grade through the exact same backend shape ({strengths, improvements,
+// delivery, overall}), so this is the one place that renders it either way.
+function feedbackCardHtml(result) {
+  return `
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <div>
+        <div style="font-size:12px;font-weight:600;color:var(--green);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Strengths</div>
+        <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.strengths)}</div>
+      </div>
+      <div>
+        <div style="font-size:12px;font-weight:600;color:var(--yellow);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Improvements</div>
+        <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.improvements)}</div>
+      </div>
+      <div>
+        <div style="font-size:12px;font-weight:600;color:var(--accent);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Delivery</div>
+        <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.delivery)}</div>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:12px">
+        <div style="font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Overall</div>
+        <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.overall)}</div>
+      </div>
+    </div>`;
 }
 
 async function submitPracticeAnswer() {
@@ -2066,7 +2098,7 @@ async function submitPracticeAnswer() {
     alert('Type or dictate an answer first.');
     return;
   }
-  if (_practiceRecognizing) _practiceRecognition.stop();
+  if (_activeDictation && _activeDictation.textareaId === 'practice-answer-input') _activeDictation.recognition.stop();
 
   const status = document.getElementById('practice-submit-status');
   const feedback = document.getElementById('practice-feedback');
@@ -2083,25 +2115,7 @@ async function submitPracticeAnswer() {
       }),
     });
     status.textContent = '';
-    feedback.innerHTML = `
-      <div class="card" style="display:flex;flex-direction:column;gap:14px">
-        <div>
-          <div style="font-size:12px;font-weight:600;color:var(--green);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Strengths</div>
-          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.strengths)}</div>
-        </div>
-        <div>
-          <div style="font-size:12px;font-weight:600;color:var(--yellow);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Improvements</div>
-          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.improvements)}</div>
-        </div>
-        <div>
-          <div style="font-size:12px;font-weight:600;color:var(--accent);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Delivery</div>
-          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.delivery)}</div>
-        </div>
-        <div style="border-top:1px solid var(--border);padding-top:12px">
-          <div style="font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.3px;margin-bottom:4px">Overall</div>
-          <div style="font-size:13px;line-height:1.6;white-space:pre-wrap">${escHtml(result.overall)}</div>
-        </div>
-      </div>`;
+    feedback.innerHTML = feedbackCardHtml(result);
   } catch (e) {
     status.textContent = '';
     feedback.innerHTML = `<div class="cell-empty" style="color:var(--yellow)">${escHtml(e.message || 'Failed to get feedback')}</div>`;
@@ -2646,12 +2660,70 @@ function renderInterviewRounds(interviews) {
               <div style="font-size:13px;color:var(--muted);line-height:1.6;white-space:pre-wrap;flex:1" id="interview-outline-${ri}-${qi}">${formatOutlineHtml(qa.outline)}</div>
               <button class="btn btn-ghost btn-sm" style="font-size:11px;flex-shrink:0" onclick="copyResultText('interview-outline-${ri}-${qi}')">Copy</button>
             </div>
+            <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px">
+              <textarea id="interview-answer-${ri}-${qi}" rows="4" style="min-height:70px;font-size:13px;font-family:var(--font);width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;color:var(--text);line-height:1.55;padding:10px;resize:vertical" placeholder="Type your answer, or click Dictate and speak it out loud…">${escHtml(qa.answer || '')}</textarea>
+              <button class="btn btn-ghost btn-sm" style="margin-top:6px" onclick="toggleDictation('interview-answer-${ri}-${qi}', this)">🎤 Dictate</button>
+              <div id="interview-answer-feedback-${ri}-${qi}" style="margin-top:10px">${qa.feedback ? feedbackCardHtml(qa.feedback) : ''}</div>
+            </div>
           </div>
         `).join('')}
+        <div style="display:flex;align-items:center;gap:10px">
+          <button class="btn btn-primary btn-sm" onclick="submitInterviewAnswers('${round.id}', ${ri}, ${(round.questions || []).length})">Submit Answers</button>
+          <span id="interview-submit-status-${ri}" style="font-size:12px;color:var(--muted)"></span>
+        </div>
+        <div id="interview-career-doc-update-${ri}">${round.career_doc_update ? careerDocUpdateHtml(round.career_doc_update) : ''}</div>
       </div>
     </details>
   `;
   }).join('');
+}
+
+// Mirrors renderTodoChanges()'s "+ Added / nothing happened, here's why" display pattern — the
+// career-doc-update step is a side effect of submitting answers, not the main result, so this
+// stays a small, understated summary rather than another full feedback card.
+function careerDocUpdateHtml(update) {
+  if (!update.added) {
+    return `<div class="cell-empty" style="margin-top:4px">${escHtml(update.reason || 'No changes to your Career Reference doc.')}</div>`;
+  }
+  const items = (update.items_added || []).map(text =>
+    `<div style="margin-bottom:4px">+ <strong style="color:var(--text)">Added to Career Reference doc:</strong> ${escHtml(text)}</div>`
+  ).join('');
+  return `<div style="font-size:12px;color:var(--muted);margin-top:4px">${items || '+ Added new material to your Career Reference doc.'}</div>`;
+}
+
+async function submitInterviewAnswers(roundId, roundIndex, questionCount) {
+  const answers = [];
+  for (let qi = 0; qi < questionCount; qi++) {
+    answers.push(document.getElementById(`interview-answer-${roundIndex}-${qi}`).value.trim());
+  }
+  if (!answers.some(a => a)) {
+    alert('Type or dictate at least one answer first.');
+    return;
+  }
+  // Stop any in-progress dictation on this round before submitting, so the answer being
+  // recorded is the finalized one, not a half-captured interim transcript.
+  if (_activeDictation && _activeDictation.textareaId.startsWith(`interview-answer-${roundIndex}-`)) {
+    _activeDictation.recognition.stop();
+  }
+
+  const status = document.getElementById(`interview-submit-status-${roundIndex}`);
+  status.textContent = 'Grading your answers…';
+  try {
+    const result = await api(`/api/applications/${_interviewAppId}/interview/${roundId}/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify({ answers }),
+    });
+    if (result.errors && result.errors.length > 0) {
+      console.error('Some answers failed to grade:', result.errors);
+    }
+    // Reload fresh from disk rather than patching the DOM in place — same approach
+    // regenerateInterviewRound() already uses, and simplest way to show the newly persisted
+    // answers/feedback/career-doc-update exactly as they're now stored.
+    await loadInterviewDetail(_interviewAppId);
+  } catch (e) {
+    status.textContent = '';
+    alert(e.message || 'Failed to grade answers');
+  }
 }
 
 async function regenerateInterviewRound(btn, roundId) {

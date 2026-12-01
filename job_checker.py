@@ -4207,6 +4207,154 @@ def grade_interview_answer(question: str, answer: str, outline: str, career_docs
     }
 
 
+def _career_doc_id(settings: dict) -> str:
+    """Extract the Career Reference Google Doc's id from settings (the 'bio' gdoc_urls entry —
+    same field load_career_docs() reads for generation context), or raise ValueError with a
+    message safe to surface directly to the UI. Mirrors _todo_doc_id() exactly, kept as a
+    separate function rather than generalizing that one — it's already used in several places,
+    and this is simple enough not to be worth the risk of touching it."""
+    bio_url = (settings.get('gdoc_urls') or {}).get('bio', '')
+    if not bio_url:
+        raise ValueError('No Career Reference doc configured in Settings.')
+    m = re.search(r'/document/d/([a-zA-Z0-9_-]+)', bio_url)
+    if not m:
+        raise ValueError(f'Could not extract doc ID from Career Reference URL: {bio_url}')
+    return m.group(1)
+
+
+def _append_to_gdoc(doc_id: str, heading: str, text: str) -> None:
+    """
+    Append a clearly-demarcated block of text to the end of a Google Doc, under its own heading
+    line, rather than blending into existing content — so anything written here is easy for the
+    user to spot, review, and fold into the doc's real structure later by hand. Same end-index
+    lookup _write_todo_table() already uses (the Docs API only knows real paragraph indices once
+    the doc is actually fetched), just a single insertText instead of a full table rebuild.
+    """
+    docs = _docs_service()
+    doc = docs.documents().get(documentId=doc_id).execute()
+    end_index = doc['body']['content'][-1]['endIndex']
+    # endIndex points one past the document's final newline — insert just before it so this
+    # doesn't create a trailing empty paragraph after the appended text.
+    insert_at = max(1, end_index - 1)
+    full_text = f'\n\n{heading}\n{text}\n'
+    docs.documents().batchUpdate(documentId=doc_id, body={
+        'requests': [{'insertText': {'location': {'index': insert_at}, 'text': full_text}}],
+    }).execute()
+
+
+def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_key: str = 'sonnet') -> tuple:
+    """
+    One Claude call: given the candidate's own real answers to interview practice questions and
+    their FULL existing Career Reference doc, identify factual material (a specific story,
+    metric, skill, or experience) genuinely mentioned in the answers that isn't already
+    represented in the doc — and draft ready-to-append text for just that new material.
+
+    Deliberately uses the full bio text, not the short career_summary.md rate_job_fit() switched
+    to for cost reasons (2026-10-07) — that fix was correct for a coarse 1-5 fit judgment, but
+    this operation's entire point is checking against the *complete* existing record; checking
+    against a short summary instead would make nearly everything look "new" just because the
+    summary omits detail, flooding the doc with material that's already in the full bio.
+
+    Returns (new_material: str, items_added: list[str], usage: dict) — new_material is '' when
+    nothing new was found. Raises on API/config failure, same as every other Claude-calling
+    function here; the caller (_update_career_doc_from_answers()) is what soft-fails.
+    """
+    api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
+    if not api_key or api_key == 'your-key-here':
+        raise RuntimeError('ANTHROPIC_API_KEY not set')
+    if not HAS_ANTHROPIC:
+        raise RuntimeError('anthropic package not installed')
+
+    client = anthropic_sdk.Anthropic(api_key=api_key)
+    qa_text = '\n\n'.join(f"Q: {p['question']}\nA: {p['answer']}" for p in qa_pairs)
+
+    system_prompt = (
+        "You compare a candidate's interview practice answers against their existing career "
+        "reference document and identify genuinely new material worth adding to that document.\n\n"
+        "For each answer, check whether its SPECIFIC content (a particular story, named example, "
+        "metric, project, or concrete detail) is already captured at that same level of "
+        "specificity somewhere in the document. A generic, abstract mention elsewhere in the "
+        "document (e.g. a one-line bullet like 'mentoring others' or 'cross-functional "
+        "leadership') does NOT already cover a concrete story that demonstrates it — concrete "
+        "examples are exactly what this document should accumulate, so a specific story "
+        "illustrating a trait the document only names in passing still counts as new. Only treat "
+        "something as already covered when a comparably specific example already exists for that "
+        "same point — not when the answer is itself too vague or generic to add any real detail "
+        "beyond what's already there.\n\n"
+        "For anything that is new, draft it as concise, ready-to-paste text in the same plain, "
+        "factual voice the document already uses — a statement of what the candidate did and "
+        "what happened, not a restatement of the interview question or a narrative framed around "
+        "'the candidate said.' Never invent or embellish anything beyond what the answer actually "
+        "states.\n\n"
+        "Respond in exactly this format:\n"
+        "<new_material>\n(ready-to-append text, or leave this empty if nothing new)\n</new_material>\n"
+        "<items_added>\n(one short line per distinct new item, or the single word NONE)\n</items_added>"
+    )
+    user_message = (
+        f"## Existing Career Reference Document\n{existing_bio_text}\n\n---\n\n"
+        f"## New Interview Practice Answers\n{qa_text}"
+    )
+
+    message = client.messages.create(
+        model=MODELS.get(model_key, MODELS['sonnet']),
+        max_tokens=3000,
+        system=system_prompt,
+        messages=[{'role': 'user', 'content': user_message}],
+    )
+    text = message.content[0].text
+
+    def extract(tag):
+        m = re.search(rf'<{tag}>(.*?)</{tag}>', text, re.DOTALL)
+        return m.group(1).strip() if m else ''
+
+    new_material = extract('new_material')
+    items_raw = extract('items_added')
+    items_added = [
+        line.strip('- ').strip() for line in items_raw.splitlines()
+        if line.strip() and line.strip().upper() != 'NONE'
+    ]
+    return new_material, items_added, _usage_dict(message)
+
+
+def _update_career_doc_from_answers(qa_pairs: list, existing_bio_text: str, settings: dict,
+                                     model_key: str = 'sonnet') -> dict:
+    """
+    After the user submits practice answers for an interview round (2026-12-01), checks whether
+    any of the real factual content in those answers is genuinely new material for the Career
+    Reference doc — and if so, appends it there directly via the Docs API. Soft-fails exactly
+    like every other Google-Doc step in this app (_update_todo_doc() is the closest sibling): a
+    missing doc, missing auth, or API error is caught and logged, never blocks the answer
+    grading itself from succeeding.
+
+    Returns {'added': bool, 'items_added': [str, ...], 'reason': str, 'usage': dict} — 'reason'
+    is set whenever nothing was added (no doc configured, no answers submitted, no new material
+    found, or an error), so the UI always has something informative to show.
+    """
+    result = {'added': False, 'items_added': [], 'reason': '', 'usage': {}}
+    if not qa_pairs:
+        result['reason'] = 'No answers submitted.'
+        return result
+    try:
+        doc_id = _career_doc_id(settings)
+    except ValueError as e:
+        result['reason'] = str(e)
+        return result
+    try:
+        new_material, items_added, usage = _extract_new_career_material(qa_pairs, existing_bio_text, model_key)
+        result['usage'] = usage
+        if not new_material.strip():
+            result['reason'] = "No new material found — your answers matched what's already in the doc."
+            return result
+        heading = f"## Interview Prep Answers — {datetime.now().strftime('%B %d, %Y')}"
+        _append_to_gdoc(doc_id, heading, new_material)
+        result['added'] = True
+        result['items_added'] = items_added
+    except Exception as e:
+        print(f"  [career-doc] Could not update career reference doc: {e}")
+        result['reason'] = f'Error updating career reference doc: {e}'
+    return result
+
+
 @app.route('/api/interview-practice/questions', methods=['GET'])
 def api_get_interview_practice_questions():
     """
@@ -4838,6 +4986,92 @@ def api_regenerate_interview_round(app_id, round_id):
         return jsonify({'error': str(e)}), 500
 
     return jsonify({'ok': True, 'interview': round_})
+
+
+@app.route('/api/applications/<app_id>/interview/<round_id>/evaluate', methods=['POST'])
+def api_evaluate_interview_answers(app_id, round_id):
+    """
+    Grade the user's own typed/dictated answers to one interview round's questions, all at once
+    (2026-12-01) — the same per-question grade_interview_answer() the standalone Practice area
+    already uses, just triggered as a batch from the Interview detail page itself, against the
+    real questions for this specific round. Persists each answer plus its feedback directly onto
+    that question in interview_prep.json, so they survive a page reload exactly like everything
+    else interview-prep already persists.
+
+    Also tries to fold any genuinely new career material surfaced in the answers back into the
+    Career Reference doc (see _update_career_doc_from_answers()) — soft-fails independently of
+    the grading step, so a missing/unconfigured doc never blocks getting feedback on the answers
+    themselves.
+
+    Body: {"answers": [str, ...]} — aligned by index to this round's questions list. A blank
+    entry for a question the user left unanswered is skipped, keeping whatever answer/feedback
+    that question already had from a previous submission rather than clearing it.
+    """
+    body = request.get_json(silent=True) or {}
+    answers = body.get('answers') or []
+    if not any((a or '').strip() for a in answers):
+        return jsonify({'error': 'No answers provided.'}), 400
+
+    entry = _resolve_application_folder(app_id)
+    if not entry:
+        return jsonify({'error': 'Application not found'}), 404
+    folder = entry['folder']
+    if not os.path.isfile(os.path.join(folder, 'interview_prep.json')):
+        return jsonify({'error': 'No interview prep found for this application'}), 404
+    interviews = _read_interview_prep(folder)
+    idx = next((i for i, r in enumerate(interviews) if r['id'] == round_id), None)
+    if idx is None:
+        return jsonify({'error': 'Interview round not found'}), 404
+    round_ = interviews[idx]
+    questions = round_.get('questions', [])
+
+    data = load_data()
+    settings = data.get('settings', {})
+    matched_job = _jobs_by_safe_name(data).get((entry['company_dir'], entry['title_dir']))
+    model_key = _resolve_claude_model_key(settings.get('model', 'sonnet'))
+    career_docs = load_career_docs(settings)
+
+    # _add_token_usage() also feeds the metrics database — only call it OR the direct database
+    # write, never both, same dual-path pattern the regenerate route above already uses. Called
+    # per real API call below (not summed into one aggregate), so the metrics DB's own 'calls'
+    # count stays accurate.
+    def _record_usage(usage, mk):
+        if not usage:
+            return
+        if matched_job is not None:
+            _add_token_usage(matched_job, 'interview_practice_feedback', usage, mk)
+        else:
+            _record_daily_token_usage('interview_practice_feedback', mk, usage)
+
+    qa_pairs_for_doc = []
+    errors = []
+    for i, qa in enumerate(questions):
+        answer = (answers[i] if i < len(answers) else '').strip()
+        if not answer:
+            continue
+        try:
+            feedback = grade_interview_answer(qa['question'], answer, qa.get('outline', ''), career_docs, model_key)
+        except Exception as e:
+            errors.append(f"Q{i + 1}: {e}")
+            continue
+        qa['answer'] = answer
+        qa['feedback'] = {k: feedback[k] for k in ('strengths', 'improvements', 'delivery', 'overall')}
+        _record_usage(feedback.get('usage'), model_key)
+        qa_pairs_for_doc.append({'question': qa['question'], 'answer': answer})
+
+    round_['answers_submitted_at'] = datetime.now().strftime('%B %d, %Y %I:%M %p')
+
+    career_doc_update = _update_career_doc_from_answers(qa_pairs_for_doc, career_docs.get('bio.md', ''), settings, model_key)
+    round_['career_doc_update'] = career_doc_update
+    _record_usage(career_doc_update.get('usage'), model_key)
+
+    interviews[idx] = round_
+    _write_interview_prep(folder, interviews)
+
+    if matched_job is not None:
+        save_data(data)
+
+    return jsonify({'ok': True, 'interview': round_, 'errors': errors})
 
 
 def list_interviews() -> list:
