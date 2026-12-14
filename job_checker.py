@@ -21,6 +21,7 @@ import time
 import csv
 import io
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin, urlparse, parse_qsl, urlencode
 from pathlib import Path
@@ -29,6 +30,7 @@ import requests
 from bs4 import BeautifulSoup
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
+from pypdf import PdfReader, PdfWriter
 
 # Load .env from project directory
 try:
@@ -636,7 +638,23 @@ def scrape_lever(url: str, company_id: str, company_name: str) -> list:
 
 
 def scrape_ashby(url: str, company_id: str, company_name: str) -> list:
-    """Use the Ashby public API to fetch job postings."""
+    """
+    Use the Ashby public API to fetch job postings.
+
+    Real, severe bug fixed 2026-12-14, found while investigating why a real Kovo/Ashby job a
+    recruiter had mentioned never showed up: this function was never actually verified against a
+    live response (see the removed comment below, which admitted as much) — it read
+    data['jobPostings'], job['jobPostingPath'], and job['locationName'], but the real API
+    (confirmed live against this exact endpoint, for both of this app's two tracked Ashby
+    companies plus Kovo) returns the list under the key 'jobs', with 'jobUrl' (already an
+    absolute URL, not a relative path) and 'location' (a plain string, not 'locationName').
+    Every field read was wrong, so this function has silently returned an empty list on every
+    single Ashby scrape since the feature was built — not an error (so nothing ever flagged it),
+    just zero candidates every time. Confirmed on real data: 0 of this app's job records have
+    ever had source='ashby', despite both tracked companies having real live postings right now.
+    Also now uses the API's own 'isRemote' boolean directly instead of guessing from title/
+    location text — ground truth was sitting right there in the response, unused.
+    """
     # jobs.ashbyhq.com/COMPANY -> api.ashbyhq.com/posting-api/job-board/COMPANY
     company_match = re.search(r'ashbyhq\.com/([^/?#]+)', url)
     if not company_match:
@@ -648,30 +666,162 @@ def scrape_ashby(url: str, company_id: str, company_name: str) -> list:
         resp.raise_for_status()
         data = resp.json()
         jobs = []
-        for job in data.get('jobPostings', []):
+        for job in data.get('jobs', []):
             title = job.get('title', '')
-            job_url = job.get('jobPostingPath', '')
-            if job_url and not job_url.startswith('http'):
-                job_url = f"https://jobs.ashbyhq.com/{company_token}/{job_url.lstrip('/')}"
-            location = job.get('locationName', '')
+            job_url = job.get('jobUrl', '') or url
+            location = job.get('location', '')
+            is_remote = job.get('isRemote')
+            if is_remote is None:
+                is_remote = detect_remote(title, location)
             jobs.append({
                 'id': make_job_id(company_id, title, job_url),
                 'company_id': company_id,
                 'company_name': company_name,
                 'title': title,
-                'url': job_url or url,
+                'url': job_url,
                 'location': location,
-                'is_remote': detect_remote(title, location),
+                'is_remote': is_remote,
                 'source': 'ashby',
-                # Best-guess field name (Ashby's documented job-board field) — unverified against
-                # a real response, none of the currently-tracked Ashby companies had live public
-                # postings to check against. Degrades gracefully to '' if this is wrong, same as
-                # not having a posted date at all — not worth blocking on confirming this.
                 'posted': (job.get('publishedAt') or '')[:10],
             })
         return jobs
     except Exception as e:
         raise RuntimeError(f"Ashby API error: {e}")
+
+
+def scrape_rippling(url: str, company_id: str, company_name: str) -> list:
+    """
+    Use Rippling's public board API (2026-12-07) — found and verified live while researching why
+    a Clera-sourced lead wasn't showing up in any already-integrated source; this closes a real,
+    previously-documented gap. detect_ats_for_url() used to flag Rippling-hosted boards
+    (ats.rippling.com/<slug>) as JS-rendered and unscrapable, which was never actually true: the
+    board page's own frontend calls a clean, zero-auth JSON API underneath, same shape as
+    Greenhouse/Lever/Ashby's public APIs.
+
+    locations[].workplaceType is an authoritative, explicit field (confirmed live: 'REMOTE' for
+    a real remote posting) — used directly for is_remote instead of guessing from title/location
+    text the way detect_remote() has to for every other source. No posted-date field exists in
+    the response at all (confirmed against real data), so this falls back to the "Tracked {date}"
+    label on the Jobs tab, same as Ashby's situation.
+    """
+    board_match = re.search(r'ats\.rippling\.com/([^/?#]+)', url)
+    if not board_match:
+        return []
+    board_token = board_match.group(1)
+    api_url = f"https://ats.rippling.com/api/v2/board/{board_token}/jobs"
+    try:
+        resp = requests.get(api_url, headers=HEADERS, params={'page': 0, 'pageSize': 1000}, timeout=15)
+        resp.raise_for_status()
+        jobs = []
+        for item in resp.json().get('items', []):
+            title = item.get('name', '')
+            job_url = item.get('url', url)
+            locations = item.get('locations') or []
+            location = ', '.join(loc.get('name', '') for loc in locations if loc.get('name'))
+            is_remote = any(loc.get('workplaceType') == 'REMOTE' for loc in locations) or detect_remote(title, location)
+            jobs.append({
+                'id': make_job_id(company_id, title, job_url),
+                'company_id': company_id,
+                'company_name': company_name,
+                'title': title,
+                'url': job_url,
+                'location': location,
+                'is_remote': is_remote,
+                'source': 'rippling',
+            })
+        return jobs
+    except Exception as e:
+        raise RuntimeError(f"Rippling API error: {e}")
+
+
+# A Workday board page accepts an unauthenticated POST to its own CXS ("Career Site Experience")
+# API — the same endpoint the page's own frontend calls to render itself. Confirmed live
+# (2026-12-07) against a real tenant with zero friction; a wider open-source crawler tracking
+# hundreds of Workday tenants has documented occasional Cloudflare/bot-protection friction on
+# some of them, so this isn't guaranteed universally smooth, but it's a real, working API, not a
+# guess — a meaningful upgrade from detect_ats_for_url()'s previous "JS-rendered, scraping may be
+# limited" warning, which this scraper makes untrue for any tenant that behaves like the one
+# actually tested.
+WORKDAY_MAX_PAGES = 10  # 20 results/page (API's own hard cap) — 200 jobs is far more than one
+                         # company's real open-role count in the overwhelming majority of cases.
+
+
+def scrape_workday(url: str, company_id: str, company_name: str) -> list:
+    """
+    Parses a tracked Workday board URL — either shape Workday actually serves:
+    {tenant}.{shard}.myworkdayjobs.com/[{locale}/]{site} or
+    {shard}.myworkdaysite.com/[{locale}/]recruiting/{tenant}/{site} — into the
+    (tenant, shard, site) triple the CXS API needs, preserving whatever locale segment the
+    tracked URL used (defaults to en-US) so generated job links match the same language the user
+    was actually looking at when they copied the board URL in.
+    """
+    m = re.search(
+        r'([a-zA-Z0-9_-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:([a-zA-Z]{2}-[A-Z]{2})/)?([a-zA-Z0-9_-]+)',
+        url,
+    )
+    if not m:
+        m2 = re.search(
+            r'(wd\d+)\.myworkdaysite\.com/(?:([a-zA-Z]{2}-[A-Z]{2})/)?recruiting/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)',
+            url,
+        )
+        if not m2:
+            return []
+        shard, locale, tenant, site = m2.groups()
+    else:
+        tenant, shard, locale, site = m.groups()
+    locale = locale or 'en-US'
+
+    cxs_url = f"https://{tenant}.{shard}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
+    board_base = f"https://{tenant}.{shard}.myworkdayjobs.com/{locale}/{site}"
+
+    jobs = []
+    try:
+        for page in range(WORKDAY_MAX_PAGES):
+            resp = requests.post(
+                cxs_url, headers={**HEADERS, 'Content-Type': 'application/json'},
+                json={'appliedFacets': {}, 'limit': 20, 'offset': page * 20, 'searchText': ''},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            postings = data.get('jobPostings', [])
+            if not postings:
+                break
+            for job in postings:
+                title = job.get('title', '')
+                job_url = board_base + (job.get('externalPath') or '')
+                location = job.get('locationsText', '')
+                jobs.append({
+                    'id': make_job_id(company_id, title, job_url),
+                    'company_id': company_id,
+                    'company_name': company_name,
+                    'title': title,
+                    'url': job_url,
+                    'location': location,
+                    'is_remote': detect_remote(title, location),
+                    'source': 'workday',
+                    # postedOn is relative text ("Posted 5 Days Ago", "Posted 30+ Days Ago"), not
+                    # a real date — converted where the pattern is an exact day count; "30+" and
+                    # anything else unparseable is left blank rather than guessing a wrong date.
+                    'posted': _parse_workday_posted(job.get('postedOn', '')),
+                })
+            if len(postings) < 20 or page * 20 + 20 >= data.get('total', 0):
+                break
+        return jobs
+    except Exception as e:
+        raise RuntimeError(f"Workday API error: {e}")
+
+
+def _parse_workday_posted(posted_on: str) -> str:
+    """'Posted 5 Days Ago' -> an actual YYYY-MM-DD, 5 days before today. 'Posted 30+ Days Ago'
+    (or 'Today'/'Yesterday'/anything else unparseable) deliberately returns '' rather than
+    guessing — "30+" has no exact day count, and guessing wrong is worse than the existing
+    'Tracked {date}' fallback every source with no reliable posted date already degrades to."""
+    m = re.match(r'Posted (\d+) Days? Ago', posted_on.strip(), re.IGNORECASE)
+    if not m:
+        return ''
+    days = int(m.group(1))
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime('%Y-%m-%d')
 
 
 def scrape_generic(url: str, company_id: str, company_name: str) -> list:
@@ -743,6 +893,66 @@ def scrape_generic(url: str, company_id: str, company_name: str) -> list:
         })
 
     return jobs[:75]  # cap to avoid noise
+
+
+def scrape_siemens(url: str, company_id: str, company_name: str) -> list:
+    """
+    Siemens' career site (jobs.siemens.com) runs on Avature, confirmed live (2026-12-07) to have
+    no public JSON API — watched the real page load in a browser (125 network requests) and
+    found zero XHR/fetch calls returning job data; it's a plain server-rendered page, and its
+    pagination ("page 2/3/4" links) is a full-reload <a href> with a folderOffset query param,
+    not an AJAX call. One result page is ~6 jobs; this app's own target search for this company
+    (product manager, US) only ever returns on the order of 19 total.
+
+    Deliberately reads ONLY the first page of whatever search URL is configured for this
+    company (no folderOffset pagination) — building real pagination support for one single
+    company isn't worth it (see "individual companies aren't a priority" elsewhere in this
+    file). This is safe to do without ever missing a posting, for a reason specific to how
+    company-board scraping already works: check_all_companies() dedupes by make_job_id
+    (company_id|title|url), not by posting date, so a job already seen on a prior check is
+    simply skipped again regardless of how old it's gotten — there's no risk-window to miss
+    something, the way there would be if this instead filtered to "posted in the last N hours"
+    at scrape time (a scheduled check that happens to get skipped — this has happened for real,
+    see the launchd/pmset wake-schedule incident — would then permanently miss anything that
+    aged out of that window before the next successful run). A real 24-hour posting volume this
+    low means the first page alone will reliably contain anything genuinely new by the next
+    nightly check.
+
+    No posted-date extraction here (Avature's search results list carries no date at all — only
+    the per-job detail page does, under a "Posted since" label) and no description/
+    _fallback_jd_text either — unlike Jobicy/Himalayas, this site isn't bot-blocked (confirmed
+    live via a plain requests.get(), no Cloudflare/403), so evaluate_candidates()'s own
+    fetch_job_description() call against the real detail-page URL works fine for the one or two
+    candidates per check that actually reach that step. Posted date falls back to "Tracked
+    {date}" on the Jobs tab, same as every other source with no reliable posted field.
+    """
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+    except Exception as e:
+        raise RuntimeError(f"HTTP error: {e}")
+
+    soup = BeautifulSoup(resp.text, 'html.parser')
+    jobs = []
+    for card in soup.find_all('article', class_='article--result'):
+        link = card.find('a', class_='link', href=True)
+        if not link:
+            continue
+        title = link.get_text(strip=True)
+        job_url = link['href']
+        location_el = card.find('span', class_='list-item-location')
+        location = location_el.get_text(strip=True) if location_el else ''
+        jobs.append({
+            'id': make_job_id(company_id, title, job_url),
+            'company_id': company_id,
+            'company_name': company_name,
+            'title': title,
+            'url': job_url,
+            'location': location,
+            'is_remote': detect_remote(title, location),
+            'source': 'siemens',
+        })
+    return jobs
 
 
 # ─────────────────────────────────────────────
@@ -1280,6 +1490,12 @@ def scrape_company(company: dict) -> list:
         return scrape_lever(url, cid, name)
     elif 'ashbyhq.com' in url:
         return scrape_ashby(url, cid, name)
+    elif 'jobs.siemens.com' in url:
+        return scrape_siemens(url, cid, name)
+    elif 'ats.rippling.com' in url:
+        return scrape_rippling(url, cid, name)
+    elif 'myworkdayjobs.com' in url or 'myworkdaysite.com' in url:
+        return scrape_workday(url, cid, name)
     else:
         return scrape_generic(url, cid, name)
 
@@ -1801,17 +2017,30 @@ def detect_ats_for_url(url: str) -> dict:
                 }
 
     # ── Workday ──
+    # No longer flagged as JS-rendered/unscrapable (2026-12-07) — scrape_workday() reads the
+    # same CXS API the board page's own frontend calls, verified live against a real tenant.
     m = re.search(r'(https?://[a-zA-Z0-9_-]+\.(?:wd\d+\.)?myworkdayjobs\.com[^\s"\'<>]*)', html, re.IGNORECASE)
     if m:
         return {
             'ats': 'workday',
             'suggested_url': m.group(1).rstrip('/'),
-            'warning': 'Workday pages are JS-rendered — scraping may be limited.',
         }
 
-    # ── Rippling / Jobvite / SmartRecruiters (flag but no better URL) ──
+    # ── Rippling ──
+    # Corrected (2026-12-07) — the old pattern (app.rippling.com/ats) wasn't the real public
+    # board URL at all; a company's own page actually links to ats.rippling.com/<slug>, which
+    # scrape_rippling() reads via a real, verified public API, not JS-rendered.
+    m = re.search(r'ats\.rippling\.com/([a-zA-Z0-9_-]+)', html, re.IGNORECASE)
+    if m:
+        token = m.group(1).lower()
+        if token not in _ATS_IGNORE:
+            return {
+                'ats': 'rippling',
+                'suggested_url': f'https://ats.rippling.com/{token}/jobs',
+            }
+
+    # ── Jobvite / SmartRecruiters / iCIMS / BambooHR (flag but no better URL) ──
     for ats_name, pattern in [
-        ('rippling',        r'app\.rippling\.com/ats'),
         ('jobvite',         r'jobs\.jobvite\.com'),
         ('smartrecruiters', r'careers\.smartrecruiters\.com'),
         ('icims',           r'careers\.icims\.com'),
@@ -1945,7 +2174,15 @@ JOB_LIST_FIELDS = [
     'product_summary', 'industry', 'fit_rating', 'fit_reasoning', 'remote_status',
     'hybrid_state', 'manually_tracked', 'is_applied', 'jd_fetch_status',
     'exclusion_reason', 'exclusion_reasoning', 'reevaluate_failed', 'evaluated_at',
-    'software_status', 'posted', 'first_seen', 'source',
+    'software_status', 'posted', 'first_seen', 'source', 'is_remote',
+    # is_remote (2026-12-08): this whitelist's introduction (2026-10-21) silently dropped
+    # is_remote from every GET /api/jobs response, even though renderJobs()'s own
+    # `j.is_remote || j.source === 'adzuna'` filter (index.html) still depends on it — made every
+    # non-Adzuna job (Himalayas/Greenhouse/remote.com/Jobicy/Workable/Lever/generic/extension/
+    # Siemens — 1,348 of 3,053 real tracked jobs, confirmed live) invisible on Found/Screened/
+    # Excluded for ~7 weeks. Found-tab jobs specifically need this field since they have no
+    # remote_status yet (that's only set post-classification) — remote_status can't substitute
+    # for it the way it already does for the Screened-tab filter.
 ]
 
 @app.route('/api/jobs', methods=['GET'])
@@ -3702,7 +3939,8 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
 
 
 def generate_application_docs(job: dict, job_description: str, career_docs: dict, model_key: str = 'sonnet',
-                               additional_instructions: str = '', audit_model_key: str = None) -> dict:
+                               additional_instructions: str = '', audit_model_key: str = None,
+                               pdf_chars_per_line: int = None, pdf_lines_per_page: int = None) -> dict:
     """
     Generate cover letter and resume via Claude or Gemini, depending on model_key (2026-09-22 —
     model_key may be a MODELS key or a GEMINI_MODELS key; see the dispatch right before the
@@ -3724,15 +3962,42 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
     the model decides where (if anywhere else) it's actually relevant. Not a persistent setting —
     it exists only for this one generation, supplementing (not replacing) instructions.md's
     always-sent generic system prompt.
+
+    pdf_chars_per_line / pdf_lines_per_page (2026-12-11) — deliberately the SAME two settings
+    _estimate_pdf_lengths() already uses for the Application detail page's estimate, not a
+    separate character-limit setting. A flat character limit was tried first and rejected
+    (user-specified): it has no way to express that paragraph breaks cost real page space on
+    their own, independent of character count — a letter broken into many short paragraphs can
+    overflow at a character count that would easily fit as fewer, longer paragraphs. Reusing
+    these two settings instead means tuning them from a real overflowing PDF (the whole point of
+    the Application page's estimate) automatically improves the generation target too, rather
+    than needing two settings kept in sync by hand. Deliberately does NOT also dictate a fixed
+    paragraph count (tried and rejected, same reasoning as the flat character limit: paragraph
+    count varies letter to letter, so hardcoding one repeats the same mistake) — the model is
+    told the raw line budget and the fact that both wrapped lines and paragraph-break lines count
+    against it, and left to balance paragraph count against paragraph length itself.
     """
+    pdf_chars_per_line = pdf_chars_per_line or DEFAULT_PDF_CHARS_PER_LINE
+    pdf_lines_per_page = pdf_lines_per_page or DEFAULT_PDF_LINES_PER_PAGE
+    length_rule = (
+        'COVER LETTER LENGTH: it must fit on a single printed page. At this page\'s formatting, '
+        f'one page holds about {pdf_lines_per_page} lines total, and a line of text wraps at '
+        f'roughly {pdf_chars_per_line} characters. Both a wrapped line of text AND a blank line '
+        'between paragraphs count against that total — every paragraph break costs one line on '
+        'its own, regardless of how much text is in the paragraph. So more, shorter paragraphs '
+        'use up more of the page than fewer, longer ones, even at the same total character '
+        f'count. Budget your paragraph count and length so the total stays within about '
+        f'{pdf_lines_per_page} lines, not just under a character count.\n\n'
+    )
+
     # System prompt comes from instructions.md — only the <rules> and <generation_guidance>
     # tagged sections, not the whole doc (2026-08-27, user-specified).
     doc_instructions = _extract_instructions_sections(career_docs.get('instructions.md', ''))
     if doc_instructions:
-        system_prompt = HARD_RULES + doc_instructions
+        system_prompt = HARD_RULES + length_rule + doc_instructions
     else:
         system_prompt = (
-            HARD_RULES +
+            HARD_RULES + length_rule +
             'You are an expert job application writer. '
             'Write tailored, specific, honest cover letters and resumes. '
             'Use a confident, direct tone. No buzzwords. Be concrete.'
@@ -4140,6 +4405,19 @@ def grade_interview_answer(question: str, answer: str, outline: str, career_docs
 
     Returns {'strengths': str, 'improvements': str, 'delivery': str, 'overall': str,
     'usage': dict}. Raises on API/config failure.
+
+    'delivery' is deliberately narrow (2026-12-01, real user complaint): a text transcript
+    can't reliably reveal real pauses, tone, or pacing — any punctuation in it is the
+    speech-to-text engine's own guess about sentence boundaries, not a measurement of how the
+    candidate actually spoke. Checked against real production data: every recent dictated
+    answer came back as one unpunctuated wall of text, and the model was reading that as "this
+    person rambles in run-ons" rather than a transcription limitation, so most of the feedback
+    ended up being about the transcript, not the answer. Switching dictation engines wouldn't
+    fully fix this either — even a better speech-to-text engine's punctuation is still an
+    inference, not a recording of real pauses. The actual fix is scoping 'delivery' down to only
+    discrete word-level signals that survive transcription faithfully regardless of punctuation
+    (filler words, weak openers, literal repetition) and moving "not enough substance" into
+    'improvements' as a content gap instead of a pacing complaint — see the system prompt below.
     """
     api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
     if not api_key or api_key == 'your-key-here':
@@ -4154,20 +4432,30 @@ def grade_interview_answer(question: str, answer: str, outline: str, career_docs
 
     system_prompt = (
         "You give direct, specific feedback on a candidate's practice answer to an interview "
-        "question. The answer may come from dictated speech-to-text rather than writing, so "
-        "judge content and delivery as two separate things.\n\n"
+        "question. The answer comes from a speech-to-text transcript. That transcript cannot "
+        "reliably capture the candidate's real pauses, tone, or pacing — any punctuation in it "
+        "is the speech-to-text engine's own guess about where a sentence probably ends, not a "
+        "recording of how the candidate actually spoke. Never comment on run-on sentences, "
+        "rambling structure, pacing, or answer length as a timing judgment ('too short/long for "
+        "an interview') — these are artifacts of the transcript, not real signal, regardless of "
+        "how clean or messy the punctuation looks.\n\n"
         "Give feedback in four parts:\n"
         "1. Strengths — what the answer does well, specifically (cite the actual phrase or "
         "story, don't just say 'good example').\n"
-        "2. Improvements — what's missing, vague, or could be stronger. If the candidate's "
-        "background doc below contradicts or doesn't support a claim the answer makes, say so "
-        "directly rather than assuming the claim is true. If an outline of what to cover is "
-        "provided, note anything the outline expected that the answer didn't touch on.\n"
-        "3. Delivery — specifically about how it was said, not what: filler words (um, like, "
-        "you know), rambling or run-on structure, pacing, length (too short to be convincing, "
-        "or long enough to lose the interviewer). Speech-to-text transcripts can have minor "
-        "transcription artifacts (missing punctuation, an odd word substitution) — don't flag "
-        "those as delivery problems, they're not real.\n"
+        "2. Improvements — what's missing, vague, or could be stronger. If the answer doesn't "
+        "give enough specific, concrete detail for this question (stays abstract, skips the "
+        "outcome, needed another example), say so here as a content gap — not as a length or "
+        "pacing issue. If the candidate's background doc below contradicts or doesn't support a "
+        "claim the answer makes, say so directly rather than assuming the claim is true. If an "
+        "outline of what to cover is provided, note anything the outline expected that the "
+        "answer didn't touch on.\n"
+        "3. Delivery — ONLY discrete word choices that survive transcription regardless of "
+        "punctuation quality: filler words (um, like, you know, I mean), false starts (visibly "
+        "restarting or repeating a phrase mid-thought), a weak or undermining opener (e.g. "
+        "apologizing for the answer before giving it), and literal repetition of the same point "
+        "in different words. Do not comment on sentence structure, pacing, pauses, or length "
+        "here under any framing — if a length/depth issue is real, it belongs in Improvements "
+        "as a content gap, not here.\n"
         "4. Overall — one or two sentences, direct, on whether this answer would land well in a "
         "real interview.\n\n"
         "Be honest rather than encouraging for its own sake — this is practice specifically "
@@ -4595,6 +4883,63 @@ def _load_application_content(folder: str, date_str: str) -> dict:
     }
 
 
+# PDF length estimate (2026-12-11) — user-specified: the resume template is fixed at two pages
+# (no plans to change it) and the cover letter is meant to fit on one, but the only way to know
+# whether a given generation actually fits is opening the real filled Google Doc and eyeballing
+# the spacing. settings.pdf_chars_per_line / settings.pdf_lines_per_page are deliberately
+# hand-tuned, not computed from real font metrics — the user reviews the real rendered PDF
+# against this estimate and adjusts the two numbers until they track reality, the same
+# "observe and calibrate" loop PROBLEMS.md already uses for e.g. STATE_RANK. Computed live off
+# the stored section text on every GET /api/applications/<id> (not frozen at generation time),
+# same reasoning score_job()'s match_score is computed live against current keywords rather than
+# stored — retuning the two settings immediately changes every application's estimate, including
+# old ones, which is what makes the calibration loop actually useful.
+RESUME_BULLET_SECTION_KEYS = [
+    'RENTREDI_BULLETS', 'METIS_BULLETS', 'SONOS_BULLETS', 'SPOTIFY_PM_BULLETS', 'SPOTIFY_ENG_BULLETS',
+]
+COVER_LETTER_TARGET_PAGES = 1
+RESUME_TARGET_PAGES = 2
+DEFAULT_PDF_CHARS_PER_LINE = 95
+DEFAULT_PDF_LINES_PER_PAGE = 45
+
+
+def _estimate_line_count(text: str, chars_per_line: int) -> int:
+    """Rough, tunable line-count estimate: each existing line in the text wraps independently at
+    chars_per_line, rounded up. A blank line still counts as 1 so paragraph spacing isn't
+    silently dropped from the estimate. Deliberately simple — no real font-metric measurement —
+    since chars_per_line/lines_per_page are meant to be hand-tuned against the real rendered PDF,
+    not derived from first principles."""
+    if not text:
+        return 0
+    total = 0
+    for line in _strip_bullet_markers(text).split('\n'):
+        stripped = line.strip()
+        total += max(1, math.ceil(len(stripped) / chars_per_line)) if stripped else 1
+    return total
+
+
+def _estimate_pdf_lengths(sections: dict, settings: dict) -> dict:
+    """Live cover-letter/resume length estimate for the Application detail page — see the module
+    note above this function for why this is computed on every read rather than stored once at
+    generation time."""
+    chars_per_line = settings.get('pdf_chars_per_line') or DEFAULT_PDF_CHARS_PER_LINE
+    lines_per_page = settings.get('pdf_lines_per_page') or DEFAULT_PDF_LINES_PER_PAGE
+    cover_letter_lines = _estimate_line_count(sections.get('COVER_LETTER', ''), chars_per_line)
+    resume_lines = sum(
+        _estimate_line_count(sections.get(key, ''), chars_per_line) for key in RESUME_BULLET_SECTION_KEYS
+    )
+    return {
+        'chars_per_line': chars_per_line,
+        'lines_per_page': lines_per_page,
+        'cover_letter_lines': cover_letter_lines,
+        'cover_letter_pages': round(cover_letter_lines / lines_per_page, 2),
+        'cover_letter_target_pages': COVER_LETTER_TARGET_PAGES,
+        'resume_lines': resume_lines,
+        'resume_pages': round(resume_lines / lines_per_page, 2),
+        'resume_target_pages': RESUME_TARGET_PAGES,
+    }
+
+
 def _walk_application_folders() -> list:
     """
     Shared disk walk behind list_applications()/list_interviews() — every
@@ -4609,6 +4954,18 @@ def _walk_application_folders() -> list:
     filtering; list_applications() and list_interviews() each apply their own filter on top of
     this same shared list so the two stay structurally in sync (an entry can only ever appear in
     one of them, by construction, not by two independently-maintained conditions).
+
+    Folder names are normalized to NFC right after os.listdir() (2026-12-11, real bug: a
+    company name with an accented character, e.g. "Ōura", showed up as two separate Applications
+    entries — one with a real fit_rating, one without). Root cause: Google Drive Desktop writes
+    its local mirror of OUTPUT_FOLDER using NFD (decomposed) Unicode for accented characters,
+    while this app's own local applications/ writes land in NFC (composed) — both print
+    identically as "Ōura" but are different Python strings, so the dedup-by-key logic above never
+    recognized them as the same (company, title) and kept both. Every job record's company_name
+    (from Claude/JSON) is NFC in practice, so normalizing here is also what lets the job-record
+    join in list_applications()/list_interviews() succeed for a folder read off the Drive-mirror
+    root — before this fix that join silently failed for any accented company name sourced from
+    that root, same symptom as the duplicate-entry bug itself.
     """
     roots = [os.path.join(BASE_DIR, 'applications')]
     legacy_root = os.environ.get('OUTPUT_FOLDER', '')
@@ -4619,14 +4976,16 @@ def _walk_application_folders() -> list:
     for root in roots:
         if not os.path.isdir(root):
             continue
-        for company_dir in sorted(os.listdir(root)):
-            company_path = os.path.join(root, company_dir)
+        for raw_company_dir in sorted(os.listdir(root)):
+            company_path = os.path.join(root, raw_company_dir)
             if not os.path.isdir(company_path):
                 continue
-            for title_dir in sorted(os.listdir(company_path)):
-                title_path = os.path.join(company_path, title_dir)
+            company_dir = unicodedata.normalize('NFC', raw_company_dir)
+            for raw_title_dir in sorted(os.listdir(company_path)):
+                title_path = os.path.join(company_path, raw_title_dir)
                 if not os.path.isdir(title_path):
                     continue
+                title_dir = unicodedata.normalize('NFC', raw_title_dir)
                 folder, date_str = _find_latest_dated_folder(title_path)
                 if not folder:
                     continue
@@ -4722,7 +5081,9 @@ def api_get_application(app_id):
     if not match:
         return jsonify({'error': 'Application not found'}), 404
     content = _load_application_content(match['folder'], match['date'])
-    return jsonify({**match, **content})
+    settings = load_data().get('settings', {})
+    pdf_estimate = _estimate_pdf_lengths(content.get('sections', {}), settings)
+    return jsonify({**match, **content, 'pdf_estimate': pdf_estimate})
 
 
 def _resolve_application_folder(app_id: str) -> dict | None:
@@ -5322,14 +5683,27 @@ def _create_filled_google_doc(template_doc_id: str, folder_id: str, replacements
     a copy's placeholders are replaced with real text there's nothing left to re-fill in place,
     so a regenerate needs a fresh copy, not an edit of the old one. Trashing (not permanent
     delete) keeps this reversible.
+
+    Post-create cleanup sweep (2026-12-14) — second, independent layer of defense alongside the
+    api_generate_application()/api_generate_adhoc() generation lock: a real Kovo application
+    ended up with two non-trashed copies of this Doc after (per the user) a single intended
+    generation — the pre-create trash step above should have caught the earlier one and didn't,
+    for a reason that couldn't be root-caused (the relevant log was gone by the time this was
+    investigated). The generation lock prevents two *overlapping* calls from racing each other,
+    but can't help two genuinely separate, non-overlapping calls minutes apart, which is closer
+    to what the timestamps on that real duplicate showed. So: after creating and filling the new
+    copy, search again and trash anything else with this name in the folder other than the one
+    just created — self-healing regardless of why the earlier check missed something, rather
+    than trusting that one check to always be right.
     """
     drive = _drive_service()
     docs = _docs_service()
 
     doc_name = 'ksweeney_letter_resume'
+    escaped_name = doc_name.replace(chr(39), chr(92) + chr(39))
 
     existing = drive.files().list(
-        q=f"name = '{doc_name.replace(chr(39), chr(92) + chr(39))}' and '{folder_id}' in parents and trashed = false",
+        q=f"name = '{escaped_name}' and '{folder_id}' in parents and trashed = false",
         fields='files(id)', spaces='drive',
     ).execute()
     for f in existing.get('files', []):
@@ -5346,6 +5720,17 @@ def _create_filled_google_doc(template_doc_id: str, folder_id: str, replacements
         for key, value in replacements.items()
     ]
     docs.documents().batchUpdate(documentId=new_doc_id, body={'requests': requests_body}).execute()
+
+    try:
+        leftovers = drive.files().list(
+            q=f"name = '{escaped_name}' and '{folder_id}' in parents and trashed = false",
+            fields='files(id)', spaces='drive',
+        ).execute()
+        for f in leftovers.get('files', []):
+            if f['id'] != new_doc_id:
+                drive.files().update(fileId=f['id'], body={'trashed': True}).execute()
+    except Exception as e:
+        print(f'  [gdoc] Post-create duplicate cleanup sweep failed (non-fatal): {e}')
 
     meta = drive.files().get(fileId=new_doc_id, fields='webViewLink').execute()
     return meta['webViewLink']
@@ -6182,6 +6567,257 @@ def api_retry_google_doc(app_id):
         return jsonify({'error': str(e)}), 400
 
 
+PDF_EXPORT_MAX_SHRINK_STEPS = 3  # 3 attempts at -0.5pt each (max -1.5pt total) before giving up —
+                                  # per the user's own real test (half a point fixed a real
+                                  # one-line overflow by hand), this should almost never need
+                                  # more than the first step; it's a rare fallback, not the
+                                  # primary fix (that's generate_application_docs()'s line-budget
+                                  # prompt rule above).
+PDF_EXPORT_SHRINK_STEP_PT = 0.5
+
+
+def _find_cover_letter_text_range(doc_id: str, cover_letter_text: str):
+    """
+    Locate the (startIndex, endIndex, font_size) span of the cover letter's own text within the
+    filled Google Doc, by matching it paragraph-by-paragraph against the doc's structure — not
+    by searching for fixed anchor text like "Hello,"/"Sincerely," (fragile if the template
+    changes), but against the literal text this application's own generation produced, which
+    _create_filled_google_doc() replaceAllText-inserted into the Doc verbatim (one paragraph per
+    '\\n' in the stored string, including the blank-line paragraphs between real paragraphs).
+    Returns (None, None, None) if no contiguous run of paragraphs matches — e.g. the user has
+    since hand-edited the Doc's cover letter text directly.
+    """
+    docs = _docs_service()
+    doc = docs.documents().get(documentId=doc_id).execute()
+
+    paragraphs = []  # (text, startIndex, endIndex, font_size_or_None)
+    for el in doc.get('body', {}).get('content', []):
+        para = el.get('paragraph')
+        if not para:
+            continue
+        elements = para.get('elements', [])
+        text = ''.join(r.get('textRun', {}).get('content', '') for r in elements)
+        font_size = next((
+            r['textRun']['textStyle']['fontSize']['magnitude']
+            for r in elements
+            if r.get('textRun', {}).get('textStyle', {}).get('fontSize', {}).get('magnitude') is not None
+        ), None)
+        paragraphs.append((text.rstrip('\n'), el['startIndex'], el['endIndex'], font_size))
+
+    target_lines = cover_letter_text.split('\n')
+    n = len(target_lines)
+    for i in range(len(paragraphs) - n + 1):
+        if [p[0] for p in paragraphs[i:i + n]] == target_lines:
+            start = paragraphs[i][1]
+            end = paragraphs[i + n - 1][2]
+            font_size = next((p[3] for p in paragraphs[i:i + n] if p[3] is not None), 11)
+            return start, end, font_size
+    return None, None, None
+
+
+def _export_and_fit_application_pdf(app_id: str):
+    """
+    Shared by both PDF-export routes (api_export_pdfs() for two separate files, and
+    api_export_combined_pdf() for one combined file, 2026-12-11): resolves the application,
+    exports its already-filled Google Doc to PDF, and — if the cover letter overflowed past one
+    page — applies the font-shrink-and-retry fallback. See api_export_pdfs()'s original docstring
+    for why this fallback exists and why it's deliberately not the primary fix.
+
+    Also resolves the real Drive folder the application's filled Doc already lives in (its
+    direct parent, via the Drive API) — 2026-12-11, real gap found live: unlike every other file
+    this app generates (.txt files, sections.json, the filled Doc itself, all uploaded via
+    _upload_file_to_drive()/_create_filled_google_doc()), the exported PDFs were only ever
+    written to the local cache, never pushed to Drive, so they were the one thing missing from
+    the Drive folder the user otherwise expects everything to land in. Returning the folder id
+    here lets both callers upload the PDF(s) they write without re-deriving it (e.g. via
+    company/title, which would fail for a purged job record — this Doc-parent lookup doesn't
+    need one at all, consistent with every other part of this app treating an application's
+    content as surviving its job record).
+
+    Returns (folder, reader, num_pages, shrink_applied, drive, drive_folder_id), None on success,
+    or None, (body_dict, status_code) on failure — the caller just does
+    `result, error = _export_and_fit_application_pdf(app_id); if error: return jsonify(error[0]), error[1]`
+    so neither route duplicates every error message.
+    """
+    entry = _resolve_application_folder(app_id)
+    if not entry:
+        return None, ({'error': 'Application not found'}, 404)
+    folder = entry['folder']
+
+    sj_path = os.path.join(folder, 'sections.json')
+    if not os.path.isfile(sj_path):
+        return None, ({'error': 'No sections.json for this application'}, 400)
+    with open(sj_path, encoding='utf-8') as f:
+        sections_data = json.load(f)
+    google_doc_url = sections_data.get('google_doc_url', '')
+    if not google_doc_url:
+        return None, ({'error': 'No Google Doc for this application yet — generate or retry it first'}, 400)
+    cover_letter_text = sections_data.get('cover_letter', '')
+
+    m = re.search(r'/document/d/([a-zA-Z0-9_-]+)', google_doc_url)
+    if not m:
+        return None, ({'error': 'Could not parse a document id from the saved Google Doc URL'}, 400)
+    doc_id = m.group(1)
+
+    try:
+        drive = _drive_service()
+        docs = _docs_service()
+    except Exception as e:
+        return None, ({'error': f'Google Drive/Docs auth failed: {e}'}, 500)
+
+    try:
+        drive_folder_id = drive.files().get(fileId=doc_id, fields='parents').execute()['parents'][0]
+    except Exception as e:
+        print(f'  [pdf-export] Could not resolve Drive folder for {doc_id}, PDF(s) will stay local-only: {e}')
+        drive_folder_id = None
+
+    def _export_and_count():
+        pdf_bytes = drive.files().export_media(fileId=doc_id, mimeType='application/pdf').execute()
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        return reader, len(reader.pages)
+
+    try:
+        reader, num_pages = _export_and_count()
+    except Exception as e:
+        return None, ({'error': f'Google Drive PDF export failed: {e}'}, 500)
+
+    expected_total_pages = 1 + RESUME_TARGET_PAGES
+    shrink_applied = False
+    if num_pages > expected_total_pages and cover_letter_text:
+        start, end, base_font_size = _find_cover_letter_text_range(doc_id, cover_letter_text)
+        if start is not None:
+            for step in range(1, PDF_EXPORT_MAX_SHRINK_STEPS + 1):
+                new_size = round(base_font_size - step * PDF_EXPORT_SHRINK_STEP_PT, 1)
+                try:
+                    docs.documents().batchUpdate(documentId=doc_id, body={'requests': [{
+                        'updateTextStyle': {
+                            'range': {'startIndex': start, 'endIndex': end},
+                            'textStyle': {'fontSize': {'magnitude': new_size, 'unit': 'PT'}},
+                            'fields': 'fontSize',
+                        },
+                    }]}).execute()
+                    reader, num_pages = _export_and_count()
+                except Exception as e:
+                    return None, ({'error': f'Font-size adjustment failed: {e}'}, 500)
+                shrink_applied = True
+                if num_pages <= expected_total_pages:
+                    break
+
+    if num_pages > expected_total_pages:
+        return None, ({
+            'error': 'PDF generation failed',
+            'total_pages': num_pages,
+            'shrink_applied': shrink_applied,
+        }, 400)
+    if num_pages == 0:
+        return None, ({'error': 'Exported PDF has no pages'}, 500)
+
+    return (folder, reader, num_pages, shrink_applied, drive, drive_folder_id), None
+
+
+@app.route('/api/applications/<app_id>/export-pdfs', methods=['POST'])
+def api_export_pdfs(app_id):
+    """
+    Two-file export: page 1 of the rendered Doc is always the cover letter, everything after is
+    the resume (user-specified — the resume template is a fixed two pages with no plans to
+    change it). See _export_and_fit_application_pdf() for the shared export/overflow-fix logic.
+
+    Output filenames come from settings.cover_letter_pdf_filename / settings.resume_pdf_filename
+    (2026-12-11, user-specified), defaulting to 'ksweeney_letter.pdf' / 'ksweeney_resume.pdf' —
+    plain settings, not derived from the job/company, same "just a name, not per-job" reasoning
+    _create_filled_google_doc()'s own fixed Doc filename already uses. Also uploaded to the same
+    Drive folder every other file for this application already lives in (2026-12-11, real gap
+    found live: the user expected the PDF in their Drive-synced "Applications" folder alongside
+    the .txt files and the Doc, same as everything else — it wasn't there because nothing
+    uploaded it). Soft-fails like every other Drive step in this app — a failed upload still
+    leaves the real local file in place, just without a Drive copy.
+    """
+    result, error = _export_and_fit_application_pdf(app_id)
+    if error:
+        body, status = error
+        return jsonify(body), status
+    folder, reader, num_pages, shrink_applied, drive, drive_folder_id = result
+
+    settings = load_data().get('settings', {})
+    cover_letter_filename = settings.get('cover_letter_pdf_filename') or 'ksweeney_letter.pdf'
+    resume_filename = settings.get('resume_pdf_filename') or 'ksweeney_resume.pdf'
+
+    cover_writer = PdfWriter()
+    cover_writer.add_page(reader.pages[0])
+    cover_path = os.path.join(folder, cover_letter_filename)
+    with open(cover_path, 'wb') as f:
+        cover_writer.write(f)
+
+    resume_path = None
+    if num_pages > 1:
+        resume_writer = PdfWriter()
+        for page in reader.pages[1:]:
+            resume_writer.add_page(page)
+        resume_path = os.path.join(folder, resume_filename)
+        with open(resume_path, 'wb') as f:
+            resume_writer.write(f)
+
+    if drive_folder_id:
+        try:
+            _upload_file_to_drive(drive, drive_folder_id, cover_letter_filename, cover_path, 'application/pdf')
+            if resume_path:
+                _upload_file_to_drive(drive, drive_folder_id, resume_filename, resume_path, 'application/pdf')
+        except Exception as e:
+            print(f'  [pdf-export] Drive upload failed, local file(s) still saved: {e}')
+
+    return jsonify({
+        'ok': True,
+        'total_pages': num_pages,
+        'cover_letter_pdf': cover_path,
+        'resume_pdf': resume_path,
+        'shrink_applied': shrink_applied,
+    })
+
+
+@app.route('/api/applications/<app_id>/export-combined-pdf', methods=['POST'])
+def api_export_combined_pdf(app_id):
+    """
+    One-file export (2026-12-11, user-specified): some application upload sites only take a
+    single PDF rather than a separate cover letter + resume upload, so this writes the full
+    rendered Doc (cover letter as page 1, resume as pages 2-3) as one file instead of splitting
+    it. Shares the same export/overflow-fix logic as api_export_pdfs() via
+    _export_and_fit_application_pdf() — only the final write step differs.
+
+    Output filename comes from settings.combined_pdf_filename, defaulting to
+    'ksweeney_resume_letter.pdf' — same plain-settings convention as the two-file filenames.
+    Also uploaded to the application's Drive folder, same as api_export_pdfs() — see that
+    route's docstring for why.
+    """
+    result, error = _export_and_fit_application_pdf(app_id)
+    if error:
+        body, status = error
+        return jsonify(body), status
+    folder, reader, num_pages, shrink_applied, drive, drive_folder_id = result
+
+    settings = load_data().get('settings', {})
+    combined_filename = settings.get('combined_pdf_filename') or 'ksweeney_resume_letter.pdf'
+
+    combined_writer = PdfWriter()
+    for page in reader.pages:
+        combined_writer.add_page(page)
+    combined_path = os.path.join(folder, combined_filename)
+    with open(combined_path, 'wb') as f:
+        combined_writer.write(f)
+
+    if drive_folder_id:
+        try:
+            _upload_file_to_drive(drive, drive_folder_id, combined_filename, combined_path, 'application/pdf')
+        except Exception as e:
+            print(f'  [pdf-export] Drive upload failed, local file still saved: {e}')
+
+    return jsonify({
+        'ok': True,
+        'total_pages': num_pages,
+        'combined_pdf': combined_path,
+        'shrink_applied': shrink_applied,
+    })
+
+
 @app.route('/api/applications/<app_id>/rate', methods=['POST'])
 def api_rate_application(app_id):
     """
@@ -6407,6 +7043,41 @@ def _log_audit_result(data: dict, job: dict, result: dict) -> None:
     })
 
 
+# Generation lock (2026-12-14) — real bug found: a Kovo application ended up with two
+# non-trashed copies of its filled Google Doc in Drive after what the user confirmed was a
+# single intended "Generate documents" click, not a deliberate regenerate. Root cause unproven
+# (the relevant server log was gone by the time this was investigated), but the underlying gap is
+# real regardless of the exact trigger: nothing anywhere in this flow stops two generate requests
+# for the same (company, title) from running concurrently — no button-disable, no timeout
+# handling on the frontend fetch, no server-side coordination at all. If a client-side retry ever
+# overlaps a still-in-flight first attempt (a dropped connection the backend doesn't know about,
+# a page reload, two tabs), both proceed independently and race on the same output folder and
+# Drive folder. Keyed by _safe_name()'d (company, title) rather than a job id so it covers both
+# the tracked-job and ad-hoc routes identically — that pair is the actual shared resource both
+# ultimately write to (get_output_dir() / the Drive "Applications" folder), not any particular
+# job record. See _create_filled_google_doc()'s post-create cleanup sweep for the second,
+# independent layer of defense — this lock prevents the race; that sweep cleans up if a
+# duplicate still happens anyway (e.g. two genuinely separate, non-overlapping calls minutes
+# apart, which a lock held only for the duration of one request can't prevent).
+_generation_locks = set()
+_generation_locks_guard = threading.Lock()
+
+
+def _acquire_generation_lock(company: str, title: str) -> bool:
+    key = (_safe_name(company), _safe_name(title))
+    with _generation_locks_guard:
+        if key in _generation_locks:
+            return False
+        _generation_locks.add(key)
+        return True
+
+
+def _release_generation_lock(company: str, title: str) -> None:
+    key = (_safe_name(company), _safe_name(title))
+    with _generation_locks_guard:
+        _generation_locks.discard(key)
+
+
 @app.route('/api/jobs/<job_id>/generate', methods=['POST'])
 def api_generate_application(job_id):
     """Generate cover letter + resume for a job using the Anthropic API."""
@@ -6414,6 +7085,9 @@ def api_generate_application(job_id):
     job = next((j for j in data['jobs'] if j['id'] == job_id), None)
     if not job:
         return jsonify({'error': 'Job not found'}), 404
+
+    if not _acquire_generation_lock(job.get('company_name', ''), job.get('title', '')):
+        return jsonify({'error': 'A generation is already in progress for this job — wait for it to finish before trying again.'}), 409
 
     settings = data.get('settings', {})
     body = request.get_json(silent=True) or {}
@@ -6435,7 +7109,9 @@ def api_generate_application(job_id):
         audit_model_key = settings.get('audit_model', 'opus')
         result = generate_application_docs(job, job_description, career_docs, model_key,
                                             additional_instructions=additional_instructions,
-                                            audit_model_key=audit_model_key)
+                                            audit_model_key=audit_model_key,
+                                            pdf_chars_per_line=settings.get('pdf_chars_per_line'),
+                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'))
 
         # Defaults to applied (2026-10-13, user-specified: "I apply to most after generating
         # documents") — generate-adhoc already defaulted this to True; a tracked job's record
@@ -6476,6 +7152,8 @@ def api_generate_application(job_id):
         return jsonify({'error': str(e)}), 400
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+    finally:
+        _release_generation_lock(job.get('company_name', ''), job.get('title', ''))
 
 
 @app.route('/api/generate-adhoc', methods=['POST'])
@@ -6493,6 +7171,9 @@ def api_generate_adhoc():
 
     if not job_description:
         return jsonify({'error': 'Job description is required.'}), 400
+
+    if not _acquire_generation_lock(company, title):
+        return jsonify({'error': 'A generation is already in progress for this job — wait for it to finish before trying again.'}), 409
 
     try:
         career_docs = load_career_docs(settings)
@@ -6538,7 +7219,9 @@ def api_generate_adhoc():
         audit_model_key = settings.get('audit_model', 'opus')
         result = generate_application_docs(synthetic_job, job_description, career_docs, model_key,
                                             additional_instructions=additional_instructions,
-                                            audit_model_key=audit_model_key)
+                                            audit_model_key=audit_model_key,
+                                            pdf_chars_per_line=settings.get('pdf_chars_per_line'),
+                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'))
         file_paths = save_application_docs(synthetic_job, result, job_description, settings,
                                             additional_instructions=additional_instructions)
         # save_application_docs() mutates synthetic_job['token_usage'] in place. Only reaches
@@ -6568,6 +7251,8 @@ def api_generate_adhoc():
         return jsonify({'error': str(e)}), 400
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+    finally:
+        _release_generation_lock(company, title)
 
 
 @app.route('/api/career-docs', methods=['GET'])

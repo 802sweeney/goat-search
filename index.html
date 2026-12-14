@@ -921,6 +921,23 @@
         <a id="result-job-link" href="#" target="_blank" rel="noopener" style="color:var(--accent)">View posting ↗</a>
       </div>
 
+      <!-- Estimated length (2026-12-11) — compare against the real rendered Doc, then tune
+           Settings → General → "PDF Length Estimate" until this tracks reality. Purely
+           informational; nothing here blocks the PDF export buttons below. -->
+      <div id="application-pdf-estimate-wrap" style="background:var(--surface2);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:6px">
+        <div class="modal-label" style="margin:0">Estimated Length</div>
+        <div id="application-pdf-estimate-cover" style="font-size:12px;color:var(--muted)"></div>
+        <div id="application-pdf-estimate-resume" style="font-size:12px;color:var(--muted)"></div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="btn btn-ghost" onclick="exportApplicationPdfs()">📑 Generate Two PDFs</button>
+        <!-- One combined PDF (2026-12-11) — some application upload sites only take a single
+             PDF rather than a separate cover letter upload. -->
+        <button class="btn btn-ghost" onclick="exportApplicationCombinedPdf()">📄 Generate One PDF</button>
+        <span id="application-pdf-export-feedback" style="font-size:12px"></span>
+      </div>
+
       <!-- Fit rating — carried over from before generation, for reference -->
       <div id="application-fit-rating-wrap" style="display:none">
         <div class="modal-label">Fit rating</div>
@@ -1425,6 +1442,61 @@
         <div style="margin-top:12px">
           <button class="btn btn-primary" onclick="saveJobAgeLimitSetting()">Save</button>
           <span id="job-age-limit-feedback" style="margin-left:10px;font-size:12px;color:var(--green)"></span>
+        </div>
+      </div>
+
+      <!-- PDF length estimate tuning -->
+      <div style="margin-top:28px">
+        <label style="display:block;font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.3px;text-transform:uppercase;margin-bottom:8px">PDF Length Estimate</label>
+        <p style="color:var(--muted);font-size:13px;margin-bottom:12px;line-height:1.5">
+          Two roles: a rough, hand-tuned estimate of how many lines each generated cover
+          letter/resume will take (shown on the Application detail page), and the same two
+          numbers told to the model as its line budget when writing the cover letter, so it's
+          written to fit one page from the start. Not real font-metric measurement — compare the
+          estimate against the real rendered PDF and adjust these two numbers until it tracks
+          reality. Changing them affects both every existing application's estimate and every
+          future generation immediately.
+        </p>
+        <div style="display:flex;gap:20px;flex-wrap:wrap">
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Characters per line</label>
+            <input type="number" id="pdf-chars-per-line-input" min="1" style="width:100px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Lines per page</label>
+            <input type="number" id="pdf-lines-per-page-input" min="1" style="width:100px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+          </div>
+        </div>
+        <div style="margin-top:12px">
+          <button class="btn btn-primary" onclick="savePdfEstimateSettings()">Save</button>
+          <span id="pdf-estimate-settings-feedback" style="margin-left:10px;font-size:12px;color:var(--green)"></span>
+        </div>
+      </div>
+
+      <!-- PDF output filenames -->
+      <div style="margin-top:28px">
+        <label style="display:block;font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.3px;text-transform:uppercase;margin-bottom:8px">PDF Output Filenames</label>
+        <p style="color:var(--muted);font-size:13px;margin-bottom:12px;line-height:1.5">
+          Filenames used when "Generate Two PDFs" saves the split cover letter and resume, and
+          when "Generate One PDF" saves the combined file, into an application's folder.
+        </p>
+        <div style="display:flex;gap:20px;flex-wrap:wrap">
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Cover letter filename</label>
+            <input type="text" id="cover-letter-pdf-filename-input" style="width:220px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Resume filename</label>
+            <input type="text" id="resume-pdf-filename-input" style="width:220px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Combined filename</label>
+            <input type="text" id="combined-pdf-filename-input" style="width:220px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+          </div>
+        </div>
+        <div style="margin-top:12px">
+          <button class="btn btn-primary" onclick="savePdfFilenameSettings()">Save</button>
+          <span id="pdf-filename-settings-feedback" style="margin-left:10px;font-size:12px;color:var(--green)"></span>
         </div>
       </div>
 
@@ -4190,6 +4262,59 @@ async function rateApplication(rating) {
 let _applicationJobId = null;
 let _applicationId = null;
 
+// Estimated length (2026-12-11) — see _estimate_pdf_lengths() (job_checker.py) for how this is
+// computed; purely a comparison against the real rendered Doc, not a gate on anything. Colored
+// by how the estimate compares to the fixed target (cover letter 1 page, resume 2 pages, per
+// the user's template) so an overflow is visible at a glance without reading the numbers.
+function renderPdfEstimate(estimate) {
+  if (!estimate) return;
+  const fmt = (label, lines, pages, target) => {
+    const over = pages > target;
+    const color = over ? 'var(--red)' : (pages > target * 0.9 ? 'var(--yellow)' : 'var(--muted)');
+    return `<span style="color:${color}">${label}: ~${lines} lines → ~${pages} page${pages === 1 ? '' : 's'} (target: ${target})</span>`;
+  };
+  document.getElementById('application-pdf-estimate-cover').innerHTML =
+    fmt('Cover letter', estimate.cover_letter_lines, estimate.cover_letter_pages, estimate.cover_letter_target_pages);
+  document.getElementById('application-pdf-estimate-resume').innerHTML =
+    fmt('Resume', estimate.resume_lines, estimate.resume_pages, estimate.resume_target_pages);
+}
+
+async function exportApplicationPdfs() {
+  if (!_applicationId) return;
+  const fb = document.getElementById('application-pdf-export-feedback');
+  fb.style.color = 'var(--muted)';
+  fb.textContent = 'Generating PDFs…';
+  try {
+    const result = await api(`/api/applications/${_applicationId}/export-pdfs`, { method: 'POST' });
+    if (result.error) throw new Error(result.error);
+    fb.style.color = 'var(--green)';
+    fb.textContent = result.shrink_applied
+      ? '✓ PDF successfully created with font size reduction'
+      : '✓ PDF successfully created';
+  } catch (e) {
+    fb.style.color = 'var(--red)';
+    fb.textContent = '⚠ ' + (e.message || 'PDF generation failed');
+  }
+}
+
+async function exportApplicationCombinedPdf() {
+  if (!_applicationId) return;
+  const fb = document.getElementById('application-pdf-export-feedback');
+  fb.style.color = 'var(--muted)';
+  fb.textContent = 'Generating PDF…';
+  try {
+    const result = await api(`/api/applications/${_applicationId}/export-combined-pdf`, { method: 'POST' });
+    if (result.error) throw new Error(result.error);
+    fb.style.color = 'var(--green)';
+    fb.textContent = result.shrink_applied
+      ? '✓ PDF successfully created with font size reduction'
+      : '✓ PDF successfully created';
+  } catch (e) {
+    fb.style.color = 'var(--red)';
+    fb.textContent = '⚠ ' + (e.message || 'PDF generation failed');
+  }
+}
+
 async function loadApplicationDetail(appId) {
   document.getElementById('view-result').style.display = 'none';
   try {
@@ -4209,6 +4334,8 @@ async function loadApplicationDetail(appId) {
 
     renderTodoChanges(app.todo_changes);
     renderAdditionalInstructionsUsed(app.additional_instructions);
+    renderPdfEstimate(app.pdf_estimate);
+    document.getElementById('application-pdf-export-feedback').textContent = '';
 
     const folderEl = document.getElementById('result-folder');
     folderEl.textContent = app.folder;
@@ -4502,6 +4629,15 @@ function renderSettings() {
   // Job age limit
   document.getElementById('job-age-limit-input').value = s.job_age_limit_days || 14;
 
+  // PDF length estimate tuning
+  document.getElementById('pdf-chars-per-line-input').value = s.pdf_chars_per_line || 95;
+  document.getElementById('pdf-lines-per-page-input').value = s.pdf_lines_per_page || 45;
+
+  // PDF output filenames
+  document.getElementById('cover-letter-pdf-filename-input').value = s.cover_letter_pdf_filename || 'ksweeney_letter.pdf';
+  document.getElementById('resume-pdf-filename-input').value = s.resume_pdf_filename || 'ksweeney_resume.pdf';
+  document.getElementById('combined-pdf-filename-input').value = s.combined_pdf_filename || 'ksweeney_resume_letter.pdf';
+
   // Total-sort score weights
   document.getElementById('industry-weight-input').value = s.industry_weight ?? 3;
   document.getElementById('match-weight-input').value = s.match_weight ?? 4;
@@ -4621,6 +4757,30 @@ async function saveJobAgeLimitSetting() {
   fb.textContent = '✓ Saved';
   setTimeout(() => { fb.textContent = ''; }, 2000);
   renderJobs(); // re-filter immediately so the change is visible without leaving and coming back
+}
+
+async function savePdfEstimateSettings() {
+  const charsPerLine = parseInt(document.getElementById('pdf-chars-per-line-input').value, 10) || 95;
+  const linesPerPage = parseInt(document.getElementById('pdf-lines-per-page-input').value, 10) || 45;
+  state.settings.pdf_chars_per_line = charsPerLine;
+  state.settings.pdf_lines_per_page = linesPerPage;
+  await api('/api/settings', { method: 'POST', body: JSON.stringify({ pdf_chars_per_line: charsPerLine, pdf_lines_per_page: linesPerPage }) });
+  const fb = document.getElementById('pdf-estimate-settings-feedback');
+  fb.textContent = '✓ Saved';
+  setTimeout(() => { fb.textContent = ''; }, 2000);
+}
+
+async function savePdfFilenameSettings() {
+  const coverLetterFilename = document.getElementById('cover-letter-pdf-filename-input').value.trim() || 'ksweeney_letter.pdf';
+  const resumeFilename = document.getElementById('resume-pdf-filename-input').value.trim() || 'ksweeney_resume.pdf';
+  const combinedFilename = document.getElementById('combined-pdf-filename-input').value.trim() || 'ksweeney_resume_letter.pdf';
+  state.settings.cover_letter_pdf_filename = coverLetterFilename;
+  state.settings.resume_pdf_filename = resumeFilename;
+  state.settings.combined_pdf_filename = combinedFilename;
+  await api('/api/settings', { method: 'POST', body: JSON.stringify({ cover_letter_pdf_filename: coverLetterFilename, resume_pdf_filename: resumeFilename, combined_pdf_filename: combinedFilename }) });
+  const fb = document.getElementById('pdf-filename-settings-feedback');
+  fb.textContent = '✓ Saved';
+  setTimeout(() => { fb.textContent = ''; }, 2000);
 }
 
 async function loadLinkedinConnectionsStatus() {
