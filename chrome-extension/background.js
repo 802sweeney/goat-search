@@ -53,14 +53,15 @@ chrome.action.onClicked.addListener(async (tab) => {
 
   const reasonLabel = body.reason === 'not_remote' ? 'not remote' : 'not software-relevant';
   const messages = {
-    attached: `Attached description to "${label}"${selectionNote}.`,
-    matched:  `Matched by title/company — attached to "${label}"${selectionNote}.`,
-    created:  `Created new tracked job: "${label}"${selectionNote}.`,
-    excluded: `Not saved — ${reasonLabel}: ${body.reasoning || ''}`,
+    attached:  `Attached description to "${label}"${selectionNote}.`,
+    matched:   `Matched by title/company — attached to "${label}"${selectionNote}.`,
+    duplicate: `Already tracked — "${label}" was captured before from a different page.`,
+    created:   `Created new tracked job: "${label}"${selectionNote}.`,
+    excluded:  `Not saved — ${reasonLabel}: ${body.reasoning || ''}`,
   };
 
-  if (body.action === 'excluded') {
-    setResult('warn', messages.excluded);
+  if (body.action === 'excluded' || body.action === 'duplicate') {
+    setResult('warn', messages[body.action]);
   } else {
     setResult('ok', messages[body.action] || 'Captured.');
   }

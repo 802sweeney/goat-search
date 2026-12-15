@@ -2614,6 +2614,9 @@ def capture_job(url: str, page_text: str) -> dict:
     remote/software fit, and those get matched against jobs specifically stuck for lack of a JD
     (evaluated_at is None and jd_fetch_status not in ('ok','manual') — a different, narrower set
     than screen_found_jobs() targets, which is for jobs that already HAVE a JD but got stuck);
+    failing that, a recent-repost check (2026-12-15) against ANY already-tracked job by
+    normalized (company, title) — not just JD-less ones — catches a repeat capture of the same
+    real posting from a different URL (a different job board, a different tracking link);
     failing that, a brand new job gets created from scratch. No title_keywords/
     title_exclude_keywords gating — this is a deliberate manual action, same as
     add-from-search/generate-adhoc. A captured job that fails remote/software classification is
@@ -2621,11 +2624,12 @@ def capture_job(url: str, page_text: str) -> dict:
     stays reviewable instead of the click just silently doing nothing.
 
     Returns one of:
-      {'action': 'attached', 'job': {...}}
-      {'action': 'matched',  'job': {...}}
-      {'action': 'created',  'job': {...}}
-      {'action': 'excluded', 'job': {...}, 'reason': str, 'reasoning': str}
-      {'action': 'error', 'error': str}
+      {'action': 'attached',  'job': {...}}
+      {'action': 'matched',   'job': {...}}
+      {'action': 'duplicate', 'job': {...}}
+      {'action': 'created',   'job': {...}}
+      {'action': 'excluded',  'job': {...}, 'reason': str, 'reasoning': str}
+      {'action': 'error',     'error': str}
     """
     if not url:
         return {'action': 'error', 'error': 'No URL captured'}
@@ -2691,6 +2695,33 @@ def capture_job(url: str, page_text: str) -> dict:
         _apply_classification(match, description_for_storage, extraction, settings, now)
         save_data(data)
         return _result('matched', match)
+
+    # 3.5. Recent-repost check against ANY already-tracked job, not just JD-less ones (2026-12-15
+    # — real bug found: capturing the same real posting twice from two different pages/boards
+    # (e.g. the job's own Ashby page, then a remotehunter.com listing of the same job) created two
+    # separate tracked records, since step 1 only matches an exact URL and step 3 above only
+    # matches jobs still stuck without a JD — which this job no longer is, within seconds of the
+    # first capture. Every other ingestion source already gets this same (company, title)
+    # recent-repost check for free inside evaluate_candidates(); captures bypass that funnel
+    # entirely, so they'd never gotten it. Mirrors that same check (same RECENT_REPOST_DAYS
+    # window, same _normalize_title() normalization) rather than duplicating the dedup logic with
+    # different semantics. Deliberately does NOT re-classify or touch the existing record at all —
+    # unlike step 3's JD-less match, this job already has a real, validated JD; there's nothing to
+    # improve, only a duplicate to avoid creating.
+    is_recent_repost = any(
+        (j.get('company_name', '') or '').strip().lower() == norm_company
+        and _normalize_title(j.get('title', '')) == norm_title
+        and j.get('first_seen')
+        and (now - datetime.fromisoformat(j['first_seen'])).days < RECENT_REPOST_DAYS
+        for j in data['jobs']
+    )
+    if is_recent_repost:
+        existing_match = next((
+            j for j in data['jobs']
+            if (j.get('company_name', '') or '').strip().lower() == norm_company
+            and _normalize_title(j.get('title', '')) == norm_title
+        ), None)
+        return {'action': 'duplicate', 'job': existing_match}
 
     # 4. No match anywhere — a job found entirely outside the app's pipeline
     new_job = {
@@ -6567,75 +6598,29 @@ def api_retry_google_doc(app_id):
         return jsonify({'error': str(e)}), 400
 
 
-PDF_EXPORT_MAX_SHRINK_STEPS = 3  # 3 attempts at -0.5pt each (max -1.5pt total) before giving up —
-                                  # per the user's own real test (half a point fixed a real
-                                  # one-line overflow by hand), this should almost never need
-                                  # more than the first step; it's a rare fallback, not the
-                                  # primary fix (that's generate_application_docs()'s line-budget
-                                  # prompt rule above).
-PDF_EXPORT_SHRINK_STEP_PT = 0.5
-
-
-def _find_cover_letter_text_range(doc_id: str, cover_letter_text: str):
-    """
-    Locate the (startIndex, endIndex, font_size) span of the cover letter's own text within the
-    filled Google Doc, by matching it paragraph-by-paragraph against the doc's structure — not
-    by searching for fixed anchor text like "Hello,"/"Sincerely," (fragile if the template
-    changes), but against the literal text this application's own generation produced, which
-    _create_filled_google_doc() replaceAllText-inserted into the Doc verbatim (one paragraph per
-    '\\n' in the stored string, including the blank-line paragraphs between real paragraphs).
-    Returns (None, None, None) if no contiguous run of paragraphs matches — e.g. the user has
-    since hand-edited the Doc's cover letter text directly.
-    """
-    docs = _docs_service()
-    doc = docs.documents().get(documentId=doc_id).execute()
-
-    paragraphs = []  # (text, startIndex, endIndex, font_size_or_None)
-    for el in doc.get('body', {}).get('content', []):
-        para = el.get('paragraph')
-        if not para:
-            continue
-        elements = para.get('elements', [])
-        text = ''.join(r.get('textRun', {}).get('content', '') for r in elements)
-        font_size = next((
-            r['textRun']['textStyle']['fontSize']['magnitude']
-            for r in elements
-            if r.get('textRun', {}).get('textStyle', {}).get('fontSize', {}).get('magnitude') is not None
-        ), None)
-        paragraphs.append((text.rstrip('\n'), el['startIndex'], el['endIndex'], font_size))
-
-    target_lines = cover_letter_text.split('\n')
-    n = len(target_lines)
-    for i in range(len(paragraphs) - n + 1):
-        if [p[0] for p in paragraphs[i:i + n]] == target_lines:
-            start = paragraphs[i][1]
-            end = paragraphs[i + n - 1][2]
-            font_size = next((p[3] for p in paragraphs[i:i + n] if p[3] is not None), 11)
-            return start, end, font_size
-    return None, None, None
-
-
 def _export_and_fit_application_pdf(app_id: str):
     """
     Shared by both PDF-export routes (api_export_pdfs() for two separate files, and
-    api_export_combined_pdf() for one combined file, 2026-12-11): resolves the application,
-    exports its already-filled Google Doc to PDF, and — if the cover letter overflowed past one
-    page — applies the font-shrink-and-retry fallback. See api_export_pdfs()'s original docstring
-    for why this fallback exists and why it's deliberately not the primary fix.
+    api_export_combined_pdf() for one combined file): resolves the application and exports its
+    already-filled Google Doc to PDF — always a fresh export, reflecting whatever is actually in
+    the Doc right now, including any manual edits the user made there directly.
+
+    Deliberately does NOT validate or act on total page count (2026-12-14, user-specified,
+    reversing the font-shrink/page-count-gate approach tried earlier): page 1 is always the
+    cover letter and pages 2-3 are always the resume, full stop, regardless of how many pages
+    the Doc actually has — even a stray trailing blank page (a real case that triggered this
+    change: a harmless blank 4th page was blocking the export entirely, even though pages 1-3
+    were each exactly correct on their own). Keeping the Doc's actual formatting correct — cover
+    letter fitting on page 1, resume fitting on pages 2-3 — is the user's own responsibility via
+    manual edits in the Doc, not something this code checks or fixes.
 
     Also resolves the real Drive folder the application's filled Doc already lives in (its
-    direct parent, via the Drive API) — 2026-12-11, real gap found live: unlike every other file
-    this app generates (.txt files, sections.json, the filled Doc itself, all uploaded via
-    _upload_file_to_drive()/_create_filled_google_doc()), the exported PDFs were only ever
-    written to the local cache, never pushed to Drive, so they were the one thing missing from
-    the Drive folder the user otherwise expects everything to land in. Returning the folder id
-    here lets both callers upload the PDF(s) they write without re-deriving it (e.g. via
-    company/title, which would fail for a purged job record — this Doc-parent lookup doesn't
-    need one at all, consistent with every other part of this app treating an application's
-    content as surviving its job record).
+    direct parent, via the Drive API), so both callers can upload the PDF(s) they write without
+    re-deriving it (e.g. via company/title, which would fail for a purged job record — this
+    Doc-parent lookup doesn't need one at all).
 
-    Returns (folder, reader, num_pages, shrink_applied, drive, drive_folder_id), None on success,
-    or None, (body_dict, status_code) on failure — the caller just does
+    Returns (folder, reader, drive, drive_folder_id), None on success, or
+    None, (body_dict, status_code) on failure — the caller just does
     `result, error = _export_and_fit_application_pdf(app_id); if error: return jsonify(error[0]), error[1]`
     so neither route duplicates every error message.
     """
@@ -6652,7 +6637,6 @@ def _export_and_fit_application_pdf(app_id: str):
     google_doc_url = sections_data.get('google_doc_url', '')
     if not google_doc_url:
         return None, ({'error': 'No Google Doc for this application yet — generate or retry it first'}, 400)
-    cover_letter_text = sections_data.get('cover_letter', '')
 
     m = re.search(r'/document/d/([a-zA-Z0-9_-]+)', google_doc_url)
     if not m:
@@ -6661,7 +6645,6 @@ def _export_and_fit_application_pdf(app_id: str):
 
     try:
         drive = _drive_service()
-        docs = _docs_service()
     except Exception as e:
         return None, ({'error': f'Google Drive/Docs auth failed: {e}'}, 500)
 
@@ -6671,72 +6654,40 @@ def _export_and_fit_application_pdf(app_id: str):
         print(f'  [pdf-export] Could not resolve Drive folder for {doc_id}, PDF(s) will stay local-only: {e}')
         drive_folder_id = None
 
-    def _export_and_count():
+    try:
         pdf_bytes = drive.files().export_media(fileId=doc_id, mimeType='application/pdf').execute()
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        return reader, len(reader.pages)
-
-    try:
-        reader, num_pages = _export_and_count()
     except Exception as e:
         return None, ({'error': f'Google Drive PDF export failed: {e}'}, 500)
 
-    expected_total_pages = 1 + RESUME_TARGET_PAGES
-    shrink_applied = False
-    if num_pages > expected_total_pages and cover_letter_text:
-        start, end, base_font_size = _find_cover_letter_text_range(doc_id, cover_letter_text)
-        if start is not None:
-            for step in range(1, PDF_EXPORT_MAX_SHRINK_STEPS + 1):
-                new_size = round(base_font_size - step * PDF_EXPORT_SHRINK_STEP_PT, 1)
-                try:
-                    docs.documents().batchUpdate(documentId=doc_id, body={'requests': [{
-                        'updateTextStyle': {
-                            'range': {'startIndex': start, 'endIndex': end},
-                            'textStyle': {'fontSize': {'magnitude': new_size, 'unit': 'PT'}},
-                            'fields': 'fontSize',
-                        },
-                    }]}).execute()
-                    reader, num_pages = _export_and_count()
-                except Exception as e:
-                    return None, ({'error': f'Font-size adjustment failed: {e}'}, 500)
-                shrink_applied = True
-                if num_pages <= expected_total_pages:
-                    break
-
-    if num_pages > expected_total_pages:
-        return None, ({
-            'error': 'PDF generation failed',
-            'total_pages': num_pages,
-            'shrink_applied': shrink_applied,
-        }, 400)
-    if num_pages == 0:
+    if len(reader.pages) == 0:
         return None, ({'error': 'Exported PDF has no pages'}, 500)
 
-    return (folder, reader, num_pages, shrink_applied, drive, drive_folder_id), None
+    return (folder, reader, drive, drive_folder_id), None
 
 
 @app.route('/api/applications/<app_id>/export-pdfs', methods=['POST'])
 def api_export_pdfs(app_id):
     """
-    Two-file export: page 1 of the rendered Doc is always the cover letter, everything after is
-    the resume (user-specified — the resume template is a fixed two pages with no plans to
-    change it). See _export_and_fit_application_pdf() for the shared export/overflow-fix logic.
+    Two-file export: page 1 of the rendered Doc is always the cover letter, pages 2-3 are always
+    the resume (user-specified, fixed — not detected or validated). Any page beyond 3 (e.g. a
+    stray trailing blank page) is simply ignored, not included in either file, and does not
+    affect whether this succeeds. See _export_and_fit_application_pdf() for the shared export.
 
     Output filenames come from settings.cover_letter_pdf_filename / settings.resume_pdf_filename
     (2026-12-11, user-specified), defaulting to 'ksweeney_letter.pdf' / 'ksweeney_resume.pdf' —
     plain settings, not derived from the job/company, same "just a name, not per-job" reasoning
     _create_filled_google_doc()'s own fixed Doc filename already uses. Also uploaded to the same
-    Drive folder every other file for this application already lives in (2026-12-11, real gap
-    found live: the user expected the PDF in their Drive-synced "Applications" folder alongside
-    the .txt files and the Doc, same as everything else — it wasn't there because nothing
-    uploaded it). Soft-fails like every other Drive step in this app — a failed upload still
-    leaves the real local file in place, just without a Drive copy.
+    Drive folder every other file for this application already lives in. Soft-fails like every
+    other Drive step in this app — a failed upload still leaves the real local file in place,
+    just without a Drive copy.
     """
     result, error = _export_and_fit_application_pdf(app_id)
     if error:
         body, status = error
         return jsonify(body), status
-    folder, reader, num_pages, shrink_applied, drive, drive_folder_id = result
+    folder, reader, drive, drive_folder_id = result
+    total_pages = len(reader.pages)
 
     settings = load_data().get('settings', {})
     cover_letter_filename = settings.get('cover_letter_pdf_filename') or 'ksweeney_letter.pdf'
@@ -6749,9 +6700,10 @@ def api_export_pdfs(app_id):
         cover_writer.write(f)
 
     resume_path = None
-    if num_pages > 1:
+    resume_pages = reader.pages[1:3]  # always pages 2-3, regardless of total page count
+    if resume_pages:
         resume_writer = PdfWriter()
-        for page in reader.pages[1:]:
+        for page in resume_pages:
             resume_writer.add_page(page)
         resume_path = os.path.join(folder, resume_filename)
         with open(resume_path, 'wb') as f:
@@ -6767,21 +6719,21 @@ def api_export_pdfs(app_id):
 
     return jsonify({
         'ok': True,
-        'total_pages': num_pages,
+        'total_pages': total_pages,
         'cover_letter_pdf': cover_path,
         'resume_pdf': resume_path,
-        'shrink_applied': shrink_applied,
     })
 
 
 @app.route('/api/applications/<app_id>/export-combined-pdf', methods=['POST'])
 def api_export_combined_pdf(app_id):
     """
-    One-file export (2026-12-11, user-specified): some application upload sites only take a
-    single PDF rather than a separate cover letter + resume upload, so this writes the full
-    rendered Doc (cover letter as page 1, resume as pages 2-3) as one file instead of splitting
-    it. Shares the same export/overflow-fix logic as api_export_pdfs() via
-    _export_and_fit_application_pdf() — only the final write step differs.
+    One-file export: some application upload sites only take a single PDF rather than a separate
+    cover letter + resume upload, so this writes pages 1-3 (cover letter + resume, always, fixed
+    — see api_export_pdfs()) as one file instead of splitting it. Capped at exactly 3 pages, not
+    the Doc's full page count — anything after page 3 (e.g. a stray trailing blank page) is
+    dropped rather than carried into the combined file. Shares the export step with
+    api_export_pdfs() via _export_and_fit_application_pdf(); only the final write step differs.
 
     Output filename comes from settings.combined_pdf_filename, defaulting to
     'ksweeney_resume_letter.pdf' — same plain-settings convention as the two-file filenames.
@@ -6792,13 +6744,14 @@ def api_export_combined_pdf(app_id):
     if error:
         body, status = error
         return jsonify(body), status
-    folder, reader, num_pages, shrink_applied, drive, drive_folder_id = result
+    folder, reader, drive, drive_folder_id = result
+    total_pages = len(reader.pages)
 
     settings = load_data().get('settings', {})
     combined_filename = settings.get('combined_pdf_filename') or 'ksweeney_resume_letter.pdf'
 
     combined_writer = PdfWriter()
-    for page in reader.pages:
+    for page in reader.pages[:3]:
         combined_writer.add_page(page)
     combined_path = os.path.join(folder, combined_filename)
     with open(combined_path, 'wb') as f:
@@ -6812,9 +6765,8 @@ def api_export_combined_pdf(app_id):
 
     return jsonify({
         'ok': True,
-        'total_pages': num_pages,
+        'total_pages': total_pages,
         'combined_pdf': combined_path,
-        'shrink_applied': shrink_applied,
     })
 
 

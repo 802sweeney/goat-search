@@ -4288,9 +4288,7 @@ async function exportApplicationPdfs() {
     const result = await api(`/api/applications/${_applicationId}/export-pdfs`, { method: 'POST' });
     if (result.error) throw new Error(result.error);
     fb.style.color = 'var(--green)';
-    fb.textContent = result.shrink_applied
-      ? '✓ PDF successfully created with font size reduction'
-      : '✓ PDF successfully created';
+    fb.textContent = '✓ PDF successfully created';
   } catch (e) {
     fb.style.color = 'var(--red)';
     fb.textContent = '⚠ ' + (e.message || 'PDF generation failed');
@@ -4306,9 +4304,7 @@ async function exportApplicationCombinedPdf() {
     const result = await api(`/api/applications/${_applicationId}/export-combined-pdf`, { method: 'POST' });
     if (result.error) throw new Error(result.error);
     fb.style.color = 'var(--green)';
-    fb.textContent = result.shrink_applied
-      ? '✓ PDF successfully created with font size reduction'
-      : '✓ PDF successfully created';
+    fb.textContent = '✓ PDF successfully created';
   } catch (e) {
     fb.style.color = 'var(--red)';
     fb.textContent = '⚠ ' + (e.message || 'PDF generation failed');
