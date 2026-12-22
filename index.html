@@ -828,6 +828,7 @@
             <option value="haiku">Haiku — ~$0.005/run</option>
             <option value="sonnet">Sonnet — ~$0.05/run</option>
             <option value="opus">Opus — ~$0.15/run</option>
+            <option value="fable">Fable — ~$0.30/run (most capable)</option>
           </optgroup>
           <optgroup label="Gemini">
             <option value="gemini-flash-lite">Gemini Flash-Lite — ~$0.30/$2.50 per MTok</option>
@@ -930,35 +931,33 @@
         <div id="application-pdf-estimate-resume" style="font-size:12px;color:var(--muted)"></div>
       </div>
 
+      <!-- Quality rating (2026-12-20, redesigned) — moved here, right above the PDF buttons, and
+           required before those buttons are clickable at all (user-specified: enforce the "rate
+           before generating PDFs" workflow structurally rather than relying on remembering to do
+           it). Deliberately does NOT show which model wrote/audited this application anymore —
+           that used to render right next to this rating and would bias it, skewing the
+           Sonnet-vs-Fable audit-model A/B test (see AB_TEST_AUDIT_MODELS in job_checker.py). Model
+           comparison still happens, just blind and in aggregate — see the Data tab's "A/B Test:
+           Cover Letter Rewrite Model" table. -->
+      <div style="display:flex;align-items:center;gap:10px">
+        <span style="font-size:12px;color:var(--muted)">Quality:</span>
+        <div id="application-rating-stars" style="display:flex;gap:2px"></div>
+        <button id="application-rating-clear" class="btn btn-ghost btn-sm" style="display:none;font-size:11px" onclick="rateApplication(null)">Clear</button>
+      </div>
+
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <button class="btn btn-ghost" onclick="exportApplicationPdfs()">📑 Generate Two PDFs</button>
         <!-- One combined PDF (2026-12-11) — some application upload sites only take a single
              PDF rather than a separate cover letter upload. -->
-        <button class="btn btn-ghost" onclick="exportApplicationCombinedPdf()">📄 Generate One PDF</button>
+        <button id="btn-generate-one-pdf" class="btn btn-ghost" onclick="exportApplicationCombinedPdf()">📄 Generate One PDF</button>
+        <button id="btn-generate-two-pdfs" class="btn btn-ghost" onclick="exportApplicationPdfs()">📑 Generate Two PDFs</button>
         <span id="application-pdf-export-feedback" style="font-size:12px"></span>
+        <span id="application-pdf-rating-required-hint" style="font-size:12px;color:var(--muted)">Rate quality above before generating PDFs</span>
       </div>
 
       <!-- Fit rating — carried over from before generation, for reference -->
       <div id="application-fit-rating-wrap" style="display:none">
         <div class="modal-label">Fit rating</div>
         <div id="application-fit-rating" style="font-size:12px;color:var(--muted);line-height:1.5;background:var(--surface2);padding:8px 10px;border-radius:6px"></div>
-      </div>
-
-      <!-- Model evaluation (2026-09-22) — which model wrote/audited this application, the
-           audit's rule-violation count, and a manual 1-5 quality rating you assign after
-           actually reading the documents. Together these are the two signals for comparing
-           which model produces the best cover letters: violations is mechanical/automatic,
-           the star rating is your own judgment call — see the Costs area for both rolled up
-           by model across every application you've rated. -->
-      <div id="application-model-eval-wrap" style="display:none;background:var(--surface2);border-radius:8px;padding:12px 14px;flex-direction:column;gap:10px">
-        <div class="modal-label" style="margin:0">Model Evaluation</div>
-        <div id="application-model-eval-models" style="font-size:12px;color:var(--muted)"></div>
-        <div id="application-model-eval-violations" style="font-size:12px;color:var(--muted)"></div>
-        <div style="display:flex;align-items:center;gap:10px">
-          <span style="font-size:12px;color:var(--muted)">Quality:</span>
-          <div id="application-rating-stars" style="display:flex;gap:2px"></div>
-          <button id="application-rating-clear" class="btn btn-ghost btn-sm" style="display:none;font-size:11px" onclick="rateApplication(null)">Clear</button>
-        </div>
       </div>
 
       <div id="result-feedback-block" style="display:none;background:var(--surface2);border-radius:8px;padding:12px 14px;font-size:12px;color:var(--muted);white-space:pre-wrap;line-height:1.6">
@@ -1154,6 +1153,7 @@
     <div class="section-title" style="margin-bottom:4px;font-size:14px">Costs</div>
     <div id="costs-by-model" style="margin-bottom:24px"></div>
     <div id="audit-by-model" style="margin-bottom:24px"></div>
+    <div id="audit-by-audit-model" style="margin-bottom:24px"></div>
     <div id="costs-list" style="margin-bottom:28px"></div>
 
     <div class="section-title" style="margin-bottom:4px;font-size:14px">Tokens Per Application, Over Time</div>
@@ -1222,6 +1222,13 @@
               <div style="font-size:11px;color:var(--muted)">Best quality · real applications</div>
             </div>
           </label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding:10px 14px;border-radius:8px;border:1px solid var(--border);flex:1;min-width:140px" id="model-fable-label">
+            <input type="radio" name="model" value="fable" onchange="saveModelSetting()" style="accent-color:var(--accent)">
+            <div>
+              <div style="font-weight:600;font-size:13px">Fable</div>
+              <div style="font-size:11px;color:var(--muted)">~$0.30/run · most capable</div>
+            </div>
+          </label>
         </div>
         <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Gemini</div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -1281,6 +1288,13 @@
           against the writing rules — independent of the Model setting above, so the audit can
           run on a stronger tier even when generation itself runs on Sonnet or Haiku.
         </p>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:12px;padding:10px 14px;border-radius:8px;border:1px solid var(--border);background:var(--surface2)">
+          <input type="checkbox" id="audit-ab-test-input" onchange="saveAuditAbTestSetting()" style="accent-color:var(--accent)">
+          <div>
+            <div style="font-weight:600;font-size:13px">A/B test: Sonnet vs Fable</div>
+            <div style="font-size:11px;color:var(--muted)">Picks randomly, 50/50, for each generation — overrides the selection below while this is on. Results on the Data tab.</div>
+          </div>
+        </label>
         <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Claude</div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding:10px 14px;border-radius:8px;border:1px solid var(--border);flex:1;min-width:140px" id="audit-model-sonnet-label">
@@ -1295,6 +1309,13 @@
             <div>
               <div style="font-weight:600;font-size:13px">Opus</div>
               <div style="font-size:11px;color:var(--muted)">Most rigorous · default</div>
+            </div>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding:10px 14px;border-radius:8px;border:1px solid var(--border);flex:1;min-width:140px" id="audit-model-fable-label">
+            <input type="radio" name="audit-model" value="fable" onchange="saveAuditModelSetting()" style="accent-color:var(--accent)">
+            <div>
+              <div style="font-weight:600;font-size:13px">Fable</div>
+              <div style="font-size:11px;color:var(--muted)">~2x Opus cost · most capable</div>
             </div>
           </label>
         </div>
@@ -1377,7 +1398,7 @@
             <input type="url" class="gdoc-input" data-doc="todo" placeholder="https://docs.google.com/document/d/..." style="width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:12px;padding:8px 10px;font-family:var(--font)" />
             <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;color:var(--muted);cursor:pointer">
               <input type="checkbox" id="todo-enabled-input" onchange="saveTodoEnabledSetting()" style="accent-color:var(--accent)">
-              Track gaps from generation feedback into this doc (costs a Haiku call per generation)
+              Track gaps from generation feedback into this doc (when off, generation itself skips writing feedback too — saves tokens there plus the Haiku matching call)
             </label>
           </div>
         </div>
@@ -1449,10 +1470,11 @@
       <div style="margin-top:28px">
         <label style="display:block;font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.3px;text-transform:uppercase;margin-bottom:8px">PDF Length Estimate</label>
         <p style="color:var(--muted);font-size:13px;margin-bottom:12px;line-height:1.5">
-          Two roles: a rough, hand-tuned estimate of how many lines each generated cover
-          letter/resume will take (shown on the Application detail page), and the same two
-          numbers told to the model as its line budget when writing the cover letter, so it's
-          written to fit one page from the start. Not real font-metric measurement — compare the
+          Drives the rough, hand-tuned estimate of how many lines each generated cover
+          letter/resume will take (shown on the Application detail page), and the generous
+          character-count MAX given to the draft step so it doesn't run wildly long before the
+          rewrite step ever sees it (see "Rewrite Step Line Budget" below for where precise length
+          enforcement actually happens now). Not real font-metric measurement — compare the
           estimate against the real rendered PDF and adjust these two numbers until it tracks
           reality. Changing them affects both every existing application's estimate and every
           future generation immediately.
@@ -1470,6 +1492,32 @@
         <div style="margin-top:12px">
           <button class="btn btn-primary" onclick="savePdfEstimateSettings()">Save</button>
           <span id="pdf-estimate-settings-feedback" style="margin-left:10px;font-size:12px;color:var(--green)"></span>
+        </div>
+      </div>
+
+      <!-- Rewrite-step line budget override (2026-12-21) — a separate knob from "Lines per
+           page" above, specifically for the number audit_cover_letter() enforces when deciding
+           whether to trim the letter. Added after a real observation: a letter estimated at 0.93
+           pages (Instacart) still had visibly unused room on the real rendered page, meaning the
+           shared Lines Per Page number is more conservative than the real page actually allows —
+           this lets that be tuned up (or down) independently, without touching the Application
+           page's displayed estimate or the draft step's own character ceiling. -->
+      <div style="margin-top:28px">
+        <label style="display:block;font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.3px;text-transform:uppercase;margin-bottom:8px">Rewrite Step Line Budget</label>
+        <p style="color:var(--muted);font-size:13px;margin-bottom:12px;line-height:1.5">
+          The line budget actually enforced during the cover-letter rewrite/audit pass — if a
+          generated letter runs over this, the audit step trims the weakest argument to fit.
+          Separate from "Lines per page" above on purpose: if the real rendered page has more (or
+          less) room than that estimate assumes, tune this number directly without touching the
+          displayed estimate. Leave blank to use "Lines per page" above.
+        </p>
+        <div>
+          <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">Lines per page (rewrite step)</label>
+          <input type="number" id="audit-lines-per-page-input" min="1" placeholder="same as above" style="width:160px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px;padding:8px 10px;font-family:var(--font)">
+        </div>
+        <div style="margin-top:12px">
+          <button class="btn btn-primary" onclick="saveAuditLinesPerPageSetting()">Save</button>
+          <span id="audit-lines-per-page-feedback" style="margin-left:10px;font-size:12px;color:var(--green)"></span>
         </div>
       </div>
 
@@ -1618,6 +1666,7 @@ let state = {
   costs: [],
   costsByModel: {},
   auditByModel: {},
+  auditByAuditModel: {},
   companies: [],
   title_keywords: [],
   desc_keywords: [],
@@ -2482,7 +2531,7 @@ const COST_PART_LABELS = {
 // Display labels for model_key values (MODELS/GEMINI_MODELS/OPENAI_MODELS keys in job_checker.py)
 // — shared by the by-model cost table and the rule-adherence table below.
 const MODEL_DISPLAY_LABELS = {
-  haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus',
+  haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable',
   'gemini-flash-lite': 'Gemini Flash-Lite', 'gemini-flash': 'Gemini Flash', 'gemini-pro': 'Gemini Pro',
   'gpt-luna': 'GPT-5.6 Luna', 'gpt-terra': 'GPT-5.6 Terra', 'gpt-astra': 'GPT-6 Astra',
 };
@@ -2492,7 +2541,7 @@ const MODEL_DISPLAY_LABELS = {
 // every time, and the three independently-priced provider families stay easy to scan rather than
 // interleaved by raw price.
 const MODEL_KEY_ORDER = [
-  'haiku', 'sonnet', 'opus',
+  'haiku', 'sonnet', 'opus', 'fable',
   'gemini-flash-lite', 'gemini-flash', 'gemini-pro',
   'gpt-luna', 'gpt-terra', 'gpt-astra',
 ];
@@ -2505,14 +2554,16 @@ function orderedModelKeys(obj) {
 async function loadCosts() {
   const [costsResult, auditResult] = await Promise.all([
     api('/api/costs').catch(() => ({ jobs: [], by_model: {} })),
-    api('/api/audit-log').catch(() => ({ log: [], by_model: {} })),
+    api('/api/audit-log').catch(() => ({ log: [], by_model: {}, by_audit_model: {} })),
   ]);
   state.costs = costsResult.jobs || [];
   state.costsByModel = costsResult.by_model || {};
   state.auditByModel = auditResult.by_model || {};
+  state.auditByAuditModel = auditResult.by_audit_model || {};
   renderCostsList();
   renderCostsByModel();
   renderAuditByModel();
+  renderAuditByAuditModel();
 }
 
 // Real dollar cost broken out by which model actually spent the tokens (2026-09-21) — the
@@ -2587,6 +2638,49 @@ function renderAuditByModel() {
               <td>${b.violated_count.toLocaleString()}</td>
               <td>${rate}</td>
               <td>${rating}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+// A/B test results: Sonnet vs. Fable as the cover-letter-rewrite (audit) model (2026-12-16,
+// user-specified — "set up a 50/50 test, choose the model randomly each time an application is
+// written"). Grouped by audit_model rather than generation_model (see renderAuditByModel() above,
+// which answers a different question — which model drafted). avg rating depends entirely on the
+// user's own manual star rating via the Application detail page, done before clicking "Generate
+// PDFs" per the user's stated workflow; interview_rate cross-references data['audit_log'] entries
+// against list_interviews() server-side (see api_get_audit_log() in job_checker.py).
+function renderAuditByAuditModel() {
+  const container = document.getElementById('audit-by-audit-model');
+  const models = orderedModelKeys(state.auditByAuditModel);
+  if (models.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+  container.innerHTML = `
+    <div class="section-title" style="margin-bottom:10px;font-size:14px">A/B Test: Cover Letter Rewrite Model</div>
+    <p style="color:var(--muted);font-size:12px;margin-bottom:10px;line-height:1.5">Which model did the rules-check-and-rewrite pass on the cover letter, your average star rating for applications it touched, and what share of those applications have since become interviews.</p>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr><th>Model</th><th>Generations</th><th>Avg rating</th><th>Interview rate</th></tr>
+        </thead>
+        <tbody>
+          ${models.map(m => {
+            const b = state.auditByAuditModel[m];
+            const rating = b.avg_quality_rating == null
+              ? '<span class="cell-empty">unrated</span>'
+              : `${b.avg_quality_rating.toFixed(2)} ★ <span class="cell-empty">(${b.rated_count} rated)</span>`;
+            const interviewRate = b.interview_rate == null
+              ? '—'
+              : `${(b.interview_rate * 100).toFixed(1)}% <span class="cell-empty">(${b.interview_count})</span>`;
+            return `<tr>
+              <td>${escHtml(MODEL_DISPLAY_LABELS[m] || m)}</td>
+              <td>${b.generations.toLocaleString()}</td>
+              <td>${rating}</td>
+              <td>${interviewRate}</td>
             </tr>`;
           }).join('')}
         </tbody>
@@ -2743,7 +2837,7 @@ function renderInterviewRounds(interviews) {
           <button class="btn btn-primary btn-sm" onclick="submitInterviewAnswers('${round.id}', ${ri}, ${(round.questions || []).length})">Submit Answers</button>
           <span id="interview-submit-status-${ri}" style="font-size:12px;color:var(--muted)"></span>
         </div>
-        <div id="interview-career-doc-update-${ri}">${round.career_doc_update ? careerDocUpdateHtml(round.career_doc_update) : ''}</div>
+        <div id="interview-career-doc-update-${ri}">${round.career_doc_update ? careerDocUpdateHtml(round.career_doc_update, round.id) : ''}</div>
       </div>
     </details>
   `;
@@ -2753,14 +2847,69 @@ function renderInterviewRounds(interviews) {
 // Mirrors renderTodoChanges()'s "+ Added / nothing happened, here's why" display pattern — the
 // career-doc-update step is a side effect of submitting answers, not the main result, so this
 // stays a small, understated summary rather than another full feedback card.
-function careerDocUpdateHtml(update) {
-  if (!update.added) {
-    return `<div class="cell-empty" style="margin-top:4px">${escHtml(update.reason || 'No changes to your Career Reference doc.')}</div>`;
+//
+// "Interview Debrief" (2026-12-17) — each proposed edit is its own reviewable card with
+// Update/Ignore buttons; nothing lands in the real Google Doc until the user clicks Update on
+// that specific edit (replacing the original 2026-12-01 design, which auto-appended a dated log
+// block to the end of the doc — clunky and broke the doc's formatting, per the user). Already-
+// resolved edits (applied/ignored) still render, read-only, so the round's history stays visible
+// on reload rather than disappearing once acted on.
+function careerDocUpdateHtml(update, roundId) {
+  const edits = update.proposed_edits || [];
+  if (edits.length === 0) {
+    return `<div class="cell-empty" style="margin-top:4px">${escHtml(update.reason || 'No changes proposed for your Career Reference doc.')}</div>`;
   }
-  const items = (update.items_added || []).map(text =>
-    `<div style="margin-bottom:4px">+ <strong style="color:var(--text)">Added to Career Reference doc:</strong> ${escHtml(text)}</div>`
-  ).join('');
-  return `<div style="font-size:12px;color:var(--muted);margin-top:4px">${items || '+ Added new material to your Career Reference doc.'}</div>`;
+  return `
+    <div style="margin-top:8px">
+      <div style="font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.3px;text-transform:uppercase;margin-bottom:6px">Interview Debrief — Proposed Career Reference Edits</div>
+      ${edits.map(edit => careerDocEditCardHtml(edit, roundId)).join('')}
+    </div>`;
+}
+
+function careerDocEditCardHtml(edit, roundId) {
+  const statusNote = edit.status === 'applied'
+    ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">✓ Updated${edit.applied_at ? ' — ' + escHtml(edit.applied_at) : ''}</div>`
+    : edit.status === 'ignored'
+      ? `<div style="font-size:11px;color:var(--muted);margin-top:4px">Ignored</div>`
+      : '';
+  const actions = edit.status === 'pending' ? `
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <button class="btn btn-primary btn-sm" onclick="applyCareerDocEdit('${roundId}','${edit.id}', this)">Update</button>
+      <button class="btn btn-ghost btn-sm" onclick="ignoreCareerDocEdit('${roundId}','${edit.id}', this)">Ignore</button>
+    </div>` : '';
+  return `
+    <div class="card" style="margin-bottom:8px;padding:12px">
+      <div style="font-size:13px;color:var(--text)">${escHtml(edit.summary)}</div>
+      ${statusNote}
+      ${actions}
+    </div>`;
+}
+
+async function applyCareerDocEdit(roundId, editId, btn) {
+  btn.disabled = true;
+  const original = btn.textContent;
+  btn.textContent = 'Updating…';
+  try {
+    await api(`/api/applications/${_interviewAppId}/interview/${roundId}/career-doc-edit/${editId}/apply`, { method: 'POST' });
+    // Same "reload fresh from disk" pattern submitInterviewAnswers()/regenerateInterviewRound()
+    // already use — simplest way to show the newly persisted edit status exactly as it's stored.
+    await loadInterviewDetail(_interviewAppId);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = original;
+    alert(e.message || 'Failed to apply edit');
+  }
+}
+
+async function ignoreCareerDocEdit(roundId, editId, btn) {
+  btn.disabled = true;
+  try {
+    await api(`/api/applications/${_interviewAppId}/interview/${roundId}/career-doc-edit/${editId}/ignore`, { method: 'POST' });
+    await loadInterviewDetail(_interviewAppId);
+  } catch (e) {
+    btn.disabled = false;
+    alert(e.message || 'Failed to ignore edit');
+  }
 }
 
 async function submitInterviewAnswers(roundId, roundIndex, questionCount) {
@@ -4183,60 +4332,23 @@ function renderAdditionalInstructionsUsed(additionalInstructions) {
   block.style.display = '';
 }
 
-// Model evaluation (2026-09-22) — which model wrote/audited this application, its rule-violation
-// count from the audit pass, and a clickable 1-5 star rating you assign after reading the
-// documents. Both signals also roll up by model in the Costs area (renderAuditByModel()) so you
-// can compare models in aggregate, not just per-application.
-function renderModelEvaluation(app) {
-  const wrap = document.getElementById('application-model-eval-wrap');
-  // Always shown (2026-09-23 fix — a real bug: this used to hide the WHOLE block, rating stars
-  // included, for any application generated before generation_model/audit_model existed on
-  // sections.json, i.e. every application from before 2026-09-21 or from a server running code
-  // older than that. Rating is useful regardless of whether we know which model wrote a given
-  // application — only the "Written by / Audited by" and violations lines actually depend on
-  // that data, so only those two lines are conditionally hidden below; the stars always render.
-  wrap.style.display = 'flex';
-
-  const modelsEl = document.getElementById('application-model-eval-models');
-  if (!app.generation_model && !app.audit_model) {
-    modelsEl.style.display = 'none';
-  } else {
-    modelsEl.style.display = '';
-    const modelLabel = (key) => key ? (MODEL_DISPLAY_LABELS[key] || key) : 'unknown';
-    modelsEl.textContent = `Written by ${modelLabel(app.generation_model)} · Audited by ${modelLabel(app.audit_model)}`;
-  }
-
-  const violationsEl = document.getElementById('application-model-eval-violations');
-  // Falsy (not just null/undefined) deliberately also catches 0 — the real ruleset always has
-  // >0 rules when the audit actually completes, so audit_total_rules: 0 is itself a real, if
-  // rarer, failure signal (a response the audit call's own JSON parser couldn't find a rule
-  // array in — see audit_cover_letter()'s except-and-fall-back-to-empty path), not a
-  // legitimately clean zero-violation result. Showing "0 / 0" here would misleadingly read as
-  // "passed every check" instead of "no audit data." An application with no audit_model/
-  // generation_model at all (pre-2026-09-21) never had a chance to run an audit pass either,
-  // so the same "did not complete" line covers that case too — just hide it entirely instead,
-  // since "audit did not complete" for an application from before the audit-tracking feature
-  // existed reads as a false alarm about that specific generation rather than what it actually is.
-  if (!app.generation_model && !app.audit_model) {
-    violationsEl.style.display = 'none';
-  } else {
-    violationsEl.style.display = '';
-    if (!app.audit_total_rules) {
-      violationsEl.textContent = 'Rule violations: audit did not complete for this generation';
-    } else {
-      violationsEl.textContent = `Rule violations: ${app.audit_violated_count} / ${app.audit_total_rules}`;
-    }
-  }
-
-  renderRatingStars(app.quality_rating);
-}
-
+// Quality rating (2026-09-22, redesigned 2026-12-20) — a clickable 1-5 star rating you assign
+// after reading the documents, required before the Generate PDF buttons become clickable
+// (user-specified: enforce "rate before generating PDFs" structurally). Deliberately no longer
+// shows which model wrote/audited this application here — that would bias the rating and skew
+// the Sonnet-vs-Fable audit-model A/B test; see the Data tab's "A/B Test: Cover Letter Rewrite
+// Model" table for the blind, aggregate comparison instead (renderAuditByAuditModel()).
 function renderRatingStars(rating) {
   const starsEl = document.getElementById('application-rating-stars');
   starsEl.innerHTML = [1, 2, 3, 4, 5].map(n => `
     <span onclick="rateApplication(${n})" title="Rate ${n}/5" style="cursor:pointer;font-size:18px;line-height:1;color:${n <= (rating || 0) ? 'var(--yellow)' : 'var(--border)'}">★</span>
   `).join('');
   document.getElementById('application-rating-clear').style.display = rating ? '' : 'none';
+
+  const rated = !!rating;
+  document.getElementById('btn-generate-one-pdf').disabled = !rated;
+  document.getElementById('btn-generate-two-pdfs').disabled = !rated;
+  document.getElementById('application-pdf-rating-required-hint').style.display = rated ? 'none' : '';
 }
 
 async function rateApplication(rating) {
@@ -4321,7 +4433,7 @@ async function loadApplicationDetail(appId) {
 
     document.getElementById('application-detail-breadcrumb').textContent = `${app.company_name}, ${app.title}`;
     renderFitRatingInto('application-fit-rating-wrap', 'application-fit-rating', app.fit_rating, app.fit_reasoning);
-    renderModelEvaluation(app);
+    renderRatingStars(app.quality_rating);
 
     populateContact(app.contact);
     const feedback = app.feedback || '';
@@ -4605,6 +4717,9 @@ function renderSettings() {
     r.checked = r.value === auditModel;
   });
 
+  // A/B test toggle
+  document.getElementById('audit-ab-test-input').checked = !!s.audit_ab_test;
+
   // Google Doc URLs
   const gdocUrls = s.gdoc_urls || {};
   document.querySelectorAll('.gdoc-input').forEach(el => {
@@ -4628,6 +4743,11 @@ function renderSettings() {
   // PDF length estimate tuning
   document.getElementById('pdf-chars-per-line-input').value = s.pdf_chars_per_line || 95;
   document.getElementById('pdf-lines-per-page-input').value = s.pdf_lines_per_page || 45;
+
+  // Rewrite step line budget — blank means "inherit Lines per page above," so an unset value
+  // must render as an empty field (showing the "same as above" placeholder), not a 0 or a
+  // duplicated copy of the other setting's number.
+  document.getElementById('audit-lines-per-page-input').value = s.audit_lines_per_page || '';
 
   // PDF output filenames
   document.getElementById('cover-letter-pdf-filename-input').value = s.cover_letter_pdf_filename || 'ksweeney_letter.pdf';
@@ -4706,6 +4826,12 @@ async function saveAuditModelSetting() {
   await api('/api/settings', { method: 'POST', body: JSON.stringify({ audit_model: selected }) });
 }
 
+async function saveAuditAbTestSetting() {
+  const enabled = document.getElementById('audit-ab-test-input').checked;
+  state.settings.audit_ab_test = enabled;
+  await api('/api/settings', { method: 'POST', body: JSON.stringify({ audit_ab_test: enabled }) });
+}
+
 async function saveTodoEnabledSetting() {
   const enabled = document.getElementById('todo-enabled-input').checked;
   state.settings.todo_enabled = enabled;
@@ -4762,6 +4888,20 @@ async function savePdfEstimateSettings() {
   state.settings.pdf_lines_per_page = linesPerPage;
   await api('/api/settings', { method: 'POST', body: JSON.stringify({ pdf_chars_per_line: charsPerLine, pdf_lines_per_page: linesPerPage }) });
   const fb = document.getElementById('pdf-estimate-settings-feedback');
+  fb.textContent = '✓ Saved';
+  setTimeout(() => { fb.textContent = ''; }, 2000);
+}
+
+async function saveAuditLinesPerPageSetting() {
+  // Blank is a deliberate, valid value here (not a parse failure to default away) — it means
+  // "inherit Lines per page above," not "use some hardcoded fallback," so an empty field must
+  // save as null/absent, not silently coerce to 45 the way savePdfEstimateSettings() does for its
+  // own inputs.
+  const raw = document.getElementById('audit-lines-per-page-input').value.trim();
+  const linesPerPage = raw ? parseInt(raw, 10) : null;
+  state.settings.audit_lines_per_page = linesPerPage;
+  await api('/api/settings', { method: 'POST', body: JSON.stringify({ audit_lines_per_page: linesPerPage }) });
+  const fb = document.getElementById('audit-lines-per-page-feedback');
   fb.textContent = '✓ Saved';
   setTimeout(() => { fb.textContent = ''; }, 2000);
 }

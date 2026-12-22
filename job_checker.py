@@ -22,6 +22,7 @@ import csv
 import io
 import sqlite3
 import unicodedata
+import random
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin, urlparse, parse_qsl, urlencode
 from pathlib import Path
@@ -3020,8 +3021,13 @@ def load_career_docs(settings: dict = None) -> dict:
 MODELS = {
     'haiku':  'claude-haiku-4-5-20251001',   # ~$0.005/run — use for testing
     'sonnet': 'claude-sonnet-4-6',            # ~$0.05/run  — use for real applications
-    'opus':   'claude-opus-5',                # ~$0.15/run  — most capable; used by default for the
-                                               # cover-letter audit pass (see audit_cover_letter())
+    'opus':   'claude-opus-5',                # ~$0.15/run  — most capable of the three original
+                                               # tiers; used by default for the cover-letter audit
+                                               # pass (see audit_cover_letter())
+    'fable':  'claude-fable-5',               # ~$0.30/run — Anthropic's single most capable model
+                                               # (2026-12-16, user-specified) — roughly 2x Opus 5's
+                                               # per-token rate; not the default for anything, an
+                                               # opt-in alternative in the model pickers
 }
 
 # Gemini models (2026-09-22, user-specified: their own Gemini API key, added to the generation
@@ -3096,6 +3102,7 @@ MODEL_PRICING = {
     'haiku':  {'input': 1.00, 'output': 5.00},
     'sonnet': {'input': 3.00, 'output': 15.00},
     'opus':   {'input': 5.00, 'output': 25.00},
+    'fable':  {'input': 10.00, 'output': 50.00},
     'gemini-flash-lite': {'input': 0.30, 'output': 2.50},
     'gemini-flash':      {'input': 0.75, 'output': 3.75},
     'gemini-pro':        {'input': 2.00, 'output': 12.00},
@@ -3204,8 +3211,12 @@ def _call_openai(model_key: str, system_instruction: str, user_content: str, max
 # 'Consumer Media & Entertainment' — the user explicitly didn't want lifestyle/outdoor apps (e.g.
 # onX) drifting into a 'social' bucket just because they might have social features; that content
 # stays in Consumer Media & Entertainment, Social Media is reserved for actual social platforms
-# (Facebook, Twitter/X, Instagram, etc.). Used both for classification and as the fixed row set in
-# Settings' per-industry 1-5 interest rating.
+# (Facebook, Twitter/X, Instagram, etc.). 'Job Boards & ATS' (2026-12-22, user-specified) is the
+# same kind of split — job board/ATS companies (Greenhouse, Ashby, LinkedIn Jobs, Indeed, etc.)
+# were landing in 'Enterprise / B2B SaaS' by default since nothing more specific existed; the user
+# wants them tracked as their own category instead, rated independently from generic B2B SaaS
+# interest. Used both for classification and as the fixed row set in Settings' per-industry 1-5
+# interest rating.
 INDUSTRIES = [
     'Fintech & Financial Services',
     'Healthcare & Health Tech',
@@ -3222,6 +3233,7 @@ INDUSTRIES = [
     'Gaming',
     'Marketing & AdTech',
     'HR Tech & Recruiting',
+    'Job Boards & ATS',
     'Legal & Compliance Tech',
     'Government, Defense & Public Sector',
     'Energy, Climate & Sustainability',
@@ -3255,7 +3267,15 @@ CLASSIFY_CRITERIA = (
     "hire from anywhere in the US except X, Y' or state-specific compensation/tax notes) is a "
     "standard payroll/legal eligibility notice, NOT an onsite requirement — a broad "
     "hiring-eligibility list like this does not make a role non-remote, even if it also mentions "
-    "an office as one optional local arrangement for people who happen to already live near it.\n\n"
+    "an office as one optional local arrangement for people who happen to already live near it. "
+    "This also covers region-based or tiered compensation structures (e.g. 'Region 1/Region 2/"
+    "Region 3 pay bands,' cost-of-living pay adjustments, or different salary ranges by state) — "
+    "nearly every remote employer pays differently by location, and a tiered pay structure is "
+    "never evidence against remote status on its own, no matter how many tiers or state "
+    "exclusions exist. Do not let a state-exclusion list or pay-tier system tip the balance "
+    "toward 'not remote' or 'conditionally remote' on its own or combined with anything else — "
+    "these are the same category of standard payroll/eligibility practice as the travel rule "
+    "above, not an onsite requirement.\n\n"
     "2. SOFTWARE: does this specific role have a significant software component — does it "
     "involve working/partnering with engineers, building software/applications/data "
     "platforms, or list required technical skills? Judge the role itself, not the company's "
@@ -3394,11 +3414,16 @@ def _location_context(candidate_location: str) -> str:
         return ''
     return (
         f"\n\nThe candidate is based in {candidate_location}. If the posting's onsite/hybrid "
-        "presence requirement OR any timezone/working-hours requirement (e.g. \"must be based in "
-        "or within N hours of [timezone]\", \"core hours aligned with [timezone] teams\") is "
-        "conditional on the candidate's own location, judge remote-ness based on what this "
-        "specific candidate would actually experience — including whether their location's "
-        "timezone satisfies the stated constraint — not the posting's most restrictive case."
+        "presence requirement, any timezone/working-hours requirement (e.g. \"must be based in "
+        "or within N hours of [timezone]\", \"core hours aligned with [timezone] teams\"), OR a "
+        "state/country hiring-eligibility exclusion list or pay-tier system is conditional on the "
+        "candidate's own location, judge remote-ness based on what this specific candidate would "
+        "actually experience — including whether their location's timezone satisfies the stated "
+        "constraint and whether their own state is excluded from eligibility — not the posting's "
+        "most restrictive case. If the candidate's own state is not on an exclusion list, a "
+        "state-exclusion list or pay-tier system elsewhere in the posting must never count as "
+        "evidence against remote status for this candidate, even if other states are excluded or "
+        "receive a different pay tier."
     )
 
 
@@ -3889,7 +3914,8 @@ def _format_audit_report(rule_results: list) -> str:
     return '\n'.join(lines)
 
 
-def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'opus') -> dict:
+def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'opus',
+                        chars_per_line: int = None, lines_per_page: int = None) -> dict:
     """
     Second Claude call, run immediately after generate_application_docs() parses its response
     into the application object — dedicated to checking (and fixing) the cover letter against the
@@ -3909,6 +3935,25 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
     entire user message. No reference doc, no job description, no other application fields
     (resume bullets/contact/feedback) ever reach this call.
 
+    chars_per_line / lines_per_page (2026-12-19, user-specified: "length requirements should be
+    enforced at the rewrite step, not the initial write") — precise length enforcement lives here
+    now, not in generate_application_docs()'s own prompt (which only gets a generous, padding-
+    averse character ceiling — see that function's length_rule). The real line count is measured
+    deterministically in Python (_estimate_line_count(), the same function the Application detail
+    page's estimate already uses, plus COVER_LETTER_TEMPLATE_OVERHEAD_LINES for the template's
+    fixed date/greeting/signature lines) BEFORE this call, not left for the model to compute
+    itself — an LLM counting wrapped lines from raw text is exactly the kind of precise, mechanical
+    task it's unreliable at, especially as the text gets longer, so the measurement is handed over
+    as a stated fact ("currently ~N lines against a budget of M") rather than asked as a task. If
+    still over budget after measuring, the model is told to cut the weakest supporting argument or
+    most redundant paragraph entirely, not compress every sentence into denser prose. Deliberately
+    reuses the EXISTING MAX_AUDIT_PASSES retry loop in generate_application_docs() rather than
+    adding a separate length-specific retry mechanism (user-specified: "do everything except
+    adding yet another audit pass" — see that loop's own comment) — since this function
+    recalculates the line count fresh from whatever cover_letter text it's actually given, a loop
+    iteration that already re-calls this function with the previous pass's corrected_cover_letter
+    naturally gets a freshly remeasured length for free, with no new mechanism needed.
+
     Returns {'rule_results': [...], 'corrected_cover_letter': str, 'usage': {...}}.
     corrected_cover_letter falls back to the original cover_letter (and rule_results to []) if the
     response couldn't be parsed for any reason — a failed audit must never destroy a perfectly
@@ -3919,7 +3964,34 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
     either way, since the instructions doc's request for plain tagged JSON output isn't
     Anthropic-specific.
     """
-    audit_instructions = _extract_audit_sections(career_docs.get('instructions.md', ''))
+    chars_per_line = chars_per_line or DEFAULT_PDF_CHARS_PER_LINE
+    lines_per_page = lines_per_page or DEFAULT_PDF_LINES_PER_PAGE
+    current_lines = _estimate_line_count(cover_letter, chars_per_line) + COVER_LETTER_TEMPLATE_OVERHEAD_LINES
+    over_by = current_lines - lines_per_page
+    if over_by > 0:
+        length_instruction = (
+            f'LENGTH CHECK: this cover letter is currently estimated at about {current_lines} '
+            f'lines total (including the surrounding template\'s fixed date/greeting/signature '
+            f'lines), against a {lines_per_page}-line single-page budget — about {over_by} lines '
+            'over. Treat this as a violation: shorten corrected_cover_letter to fit within the '
+            'budget by cutting the weakest supporting argument or most redundant paragraph '
+            'entirely, not by compressing every sentence into denser, harder-to-read prose. '
+            'Report this as its own entry in your JSON array: {"rule": "Cover letter length", '
+            '"violated": true, "offending_sentence": "", "fix": "shortened to fit the page '
+            'budget"}.\n\n'
+        )
+    else:
+        length_instruction = (
+            f'LENGTH CHECK: this cover letter is currently estimated at about {current_lines} '
+            f'lines total (including the surrounding template\'s fixed date/greeting/signature '
+            f'lines), against a {lines_per_page}-line single-page budget — it already fits, no '
+            'length changes needed. Report this as its own entry in your JSON array: {"rule": '
+            '"Cover letter length", "violated": false, "offending_sentence": "", "fix": ""}.\n\n'
+        )
+
+    # Unconditional, like HARD_RULES is for the draft step — length enforcement shouldn't
+    # silently vanish just because the user hasn't configured <rules>/<audit_procedure> content.
+    audit_instructions = length_instruction + _extract_audit_sections(career_docs.get('instructions.md', ''))
 
     if model_key in GEMINI_MODELS:
         response_text, usage = _call_gemini(model_key, audit_instructions, cover_letter, max_output_tokens=6000)
@@ -3971,11 +4043,36 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
 
 def generate_application_docs(job: dict, job_description: str, career_docs: dict, model_key: str = 'sonnet',
                                additional_instructions: str = '', audit_model_key: str = None,
-                               pdf_chars_per_line: int = None, pdf_lines_per_page: int = None) -> dict:
+                               pdf_chars_per_line: int = None, pdf_lines_per_page: int = None,
+                               collect_todo_feedback: bool = True, audit_lines_per_page: int = None) -> dict:
     """
     Generate cover letter and resume via Claude or Gemini, depending on model_key (2026-09-22 —
     model_key may be a MODELS key or a GEMINI_MODELS key; see the dispatch right before the
     draft call below and _call_gemini()).
+
+    audit_lines_per_page (2026-12-21, user-specified — settings.audit_lines_per_page) — a
+    separate line-budget knob for the rewrite/audit step specifically, decoupled from
+    pdf_lines_per_page (which still drives the Application page's displayed estimate and the
+    draft step's own character ceiling below). Added after a real observation: a real letter
+    (Instacart) estimated at 0.93 pages still had visibly unused room on the actual rendered page
+    — meaning the shared lines-per-page number is more conservative than the real page allows, and
+    the user wanted to tune the REWRITE step's enforced budget directly without also having to
+    touch the displayed estimate's own calibration. Falls back to pdf_lines_per_page when unset
+    (None or 0), so leaving it blank in Settings is a deliberate "inherit the shared number", not
+    a silently-ignored default.
+
+    collect_todo_feedback (2026-12-16, user-specified: "save some tokens") — mirrors
+    settings.todo_enabled, the same toggle _update_todo_doc() already checks before ever spending
+    a Haiku call on gap-matching. That existing gate only stopped the *downstream* cost (the
+    matching call + the doc write); it did nothing about the *upstream* cost, which turned out to
+    be the bigger one — every generation call was still being asked (by the <generation_guidance>
+    section of the user's own Agent Instructions doc) to write out a full <strategy>/
+    <missing_info>/<assessment> analysis as real output tokens, on every single application,
+    regardless of whether the toggle was on. When this is False, an explicit override is appended
+    after the doc's own instructions telling the model to skip that analysis entirely, and the
+    three feedback tags are never even extracted from the response — feedback_text comes back
+    empty, so nothing downstream (Feedback.txt, sections.json, Drive, _update_todo_doc()) has
+    anything to pick up, matching the existing all-or-nothing gate on the read side.
 
     audit_model_key (2026-09-08) controls the model used for the audit pass below —
     deliberately a separate knob from model_key (which model drafts the letter), since the
@@ -3994,31 +4091,31 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
     it exists only for this one generation, supplementing (not replacing) instructions.md's
     always-sent generic system prompt.
 
-    pdf_chars_per_line / pdf_lines_per_page (2026-12-11) — deliberately the SAME two settings
-    _estimate_pdf_lengths() already uses for the Application detail page's estimate, not a
-    separate character-limit setting. A flat character limit was tried first and rejected
-    (user-specified): it has no way to express that paragraph breaks cost real page space on
-    their own, independent of character count — a letter broken into many short paragraphs can
-    overflow at a character count that would easily fit as fewer, longer paragraphs. Reusing
-    these two settings instead means tuning them from a real overflowing PDF (the whole point of
-    the Application page's estimate) automatically improves the generation target too, rather
-    than needing two settings kept in sync by hand. Deliberately does NOT also dictate a fixed
-    paragraph count (tried and rejected, same reasoning as the flat character limit: paragraph
-    count varies letter to letter, so hardcoding one repeats the same mistake) — the model is
-    told the raw line budget and the fact that both wrapped lines and paragraph-break lines count
-    against it, and left to balance paragraph count against paragraph length itself.
+    pdf_chars_per_line / pdf_lines_per_page (2026-12-11, redesigned 2026-12-19) — the SAME two
+    settings _estimate_pdf_lengths() already uses for the Application detail page's estimate, not
+    a separate character-limit setting.
+
+    2026-12-19 user-specified redesign: precise length enforcement moved to the audit/rewrite
+    step (see audit_cover_letter()), which measures the real line count deterministically in
+    Python and can actually trim the weakest argument to fit — something this draft step can't do
+    (it only ever gets one shot at a first draft). This step's own length instruction was
+    downgraded on purpose from a precise line-wrap target (tried first — correctly accounted for
+    paragraph breaks costing their own line, but gave the model a target to write TOWARD, which
+    risked padding a short draft with filler just to approach it) to a simple, generous character
+    MAXIMUM instead — a ceiling the draft should stay under, not a number to aim for. Explicitly
+    instructed to never pad to approach this number; a tight, short-of-budget draft is exactly
+    what the audit step wants to work with, not a problem for it to fix.
     """
     pdf_chars_per_line = pdf_chars_per_line or DEFAULT_PDF_CHARS_PER_LINE
     pdf_lines_per_page = pdf_lines_per_page or DEFAULT_PDF_LINES_PER_PAGE
+    cover_letter_char_max = max(1, pdf_lines_per_page - COVER_LETTER_TEMPLATE_OVERHEAD_LINES) * pdf_chars_per_line
     length_rule = (
-        'COVER LETTER LENGTH: it must fit on a single printed page. At this page\'s formatting, '
-        f'one page holds about {pdf_lines_per_page} lines total, and a line of text wraps at '
-        f'roughly {pdf_chars_per_line} characters. Both a wrapped line of text AND a blank line '
-        'between paragraphs count against that total — every paragraph break costs one line on '
-        'its own, regardless of how much text is in the paragraph. So more, shorter paragraphs '
-        'use up more of the page than fewer, longer ones, even at the same total character '
-        f'count. Budget your paragraph count and length so the total stays within about '
-        f'{pdf_lines_per_page} lines, not just under a character count.\n\n'
+        f'COVER LETTER LENGTH: keep the full cover letter body under {cover_letter_char_max} '
+        'characters total (including spaces). This is a hard MAXIMUM, not a target to reach or '
+        'approach — write only as much as the content actually needs. Never pad, add filler '
+        'sentences, or restate a point just to use more of this budget; a shorter, tighter letter '
+        'that comes in well under this number is always preferred over a longer one that pads '
+        'to fill it.\n\n'
     )
 
     # System prompt comes from instructions.md — only the <rules> and <generation_guidance>
@@ -4032,6 +4129,18 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
             'You are an expert job application writer. '
             'Write tailored, specific, honest cover letters and resumes. '
             'Use a confident, direct tone. No buzzwords. Be concrete.'
+        )
+
+    # Override, not a conditional add — the instructions doc's own <generation_guidance> may
+    # still ask for <strategy>/<missing_info>/<assessment>, and this has to win regardless of
+    # doc content, same reasoning HARD_RULES above already relies on ("prepended unconditionally
+    # ... do not weaken without being asked"). Appended last so it's the final word.
+    if not collect_todo_feedback:
+        system_prompt += (
+            '\n\nFEEDBACK DISABLED: do not include <strategy>, <missing_info>, or <assessment> '
+            'tags or any equivalent analysis in your response, even if instructed to elsewhere '
+            'above — that feedback collection is turned off for this run. Go straight from the '
+            'resume/contact tags to the end of your response.'
         )
 
     # Build the career context (exclude instructions.md and resume.md — resume is the output template)
@@ -4139,18 +4248,22 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
     # 'mission' section of the 'contact' object") rather than as its own top-level field.
     contact_mission = extract('mission')
 
-    # Feedback
-    strategy     = extract('strategy')
-    missing_info = extract('missing_info')
-    assessment   = extract('assessment')
-    feedback_parts = []
-    if strategy:
-        feedback_parts.append('## Strategy\n' + strategy)
-    if missing_info:
-        feedback_parts.append('## Missing Info / Suggestions\n' + missing_info)
-    if assessment:
-        feedback_parts.append('## Assessment\n' + assessment)
-    feedback_text = '\n\n'.join(feedback_parts)
+    # Feedback — skipped entirely when collect_todo_feedback is False (the model was told not to
+    # emit these tags at all; no point regex-searching a response that shouldn't contain them).
+    if collect_todo_feedback:
+        strategy     = extract('strategy')
+        missing_info = extract('missing_info')
+        assessment   = extract('assessment')
+        feedback_parts = []
+        if strategy:
+            feedback_parts.append('## Strategy\n' + strategy)
+        if missing_info:
+            feedback_parts.append('## Missing Info / Suggestions\n' + missing_info)
+        if assessment:
+            feedback_parts.append('## Assessment\n' + assessment)
+        feedback_text = '\n\n'.join(feedback_parts)
+    else:
+        feedback_text = ''
 
     # Fallback: if new format not found, try legacy single-tag parse
     cover_letter = extract('cover_letter')
@@ -4202,9 +4315,11 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
     rule_results = []
     audit_usage = {'input_tokens': 0, 'output_tokens': 0}
     effective_audit_model_key = audit_model_key or 'opus'
+    effective_audit_lines_per_page = audit_lines_per_page or pdf_lines_per_page
     try:
         for _ in range(MAX_AUDIT_PASSES):
-            audit_result = audit_cover_letter(cover_letter, career_docs, effective_audit_model_key)
+            audit_result = audit_cover_letter(cover_letter, career_docs, effective_audit_model_key,
+                                              chars_per_line=pdf_chars_per_line, lines_per_page=effective_audit_lines_per_page)
             cover_letter = audit_result['corrected_cover_letter']
             rule_results = audit_result['rule_results']
             audit_usage['input_tokens'] += audit_result['usage']['input_tokens']
@@ -4541,32 +4656,89 @@ def _career_doc_id(settings: dict) -> str:
     return m.group(1)
 
 
-def _append_to_gdoc(doc_id: str, heading: str, text: str) -> None:
-    """
-    Append a clearly-demarcated block of text to the end of a Google Doc, under its own heading
-    line, rather than blending into existing content — so anything written here is easy for the
-    user to spot, review, and fold into the doc's real structure later by hand. Same end-index
-    lookup _write_todo_table() already uses (the Docs API only knows real paragraph indices once
-    the doc is actually fetched), just a single insertText instead of a full table rebuild.
-    """
-    docs = _docs_service()
-    doc = docs.documents().get(documentId=doc_id).execute()
-    end_index = doc['body']['content'][-1]['endIndex']
-    # endIndex points one past the document's final newline — insert just before it so this
-    # doesn't create a trailing empty paragraph after the appended text.
-    insert_at = max(1, end_index - 1)
-    full_text = f'\n\n{heading}\n{text}\n'
-    docs.documents().batchUpdate(documentId=doc_id, body={
-        'requests': [{'insertText': {'location': {'index': insert_at}, 'text': full_text}}],
-    }).execute()
+# Curly-quote variants -> straight, for _find_doc_insert_index()'s anchor matching only — never
+# applied to text actually written into the doc. See that function's docstring for why this is
+# needed (Google Docs stores curly quotes; the model generates straight ones even when "quoting
+# verbatim").
+_QUOTE_NORMALIZE_MAP = str.maketrans({
+    '‘': "'", '’': "'",
+    '“': '"', '”': '"',
+})
 
 
-def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_key: str = 'sonnet') -> tuple:
+def _find_doc_insert_index(doc: dict, anchor_text: str) -> int | None:
+    """
+    Locate a real Docs API insertion index immediately after an exact, UNAMBIGUOUS occurrence of
+    anchor_text in the document body — used by the Interview Debrief flow (see
+    _propose_career_doc_edits() below) to weave a proposed edit in next to the existing sentence
+    it continues, rather than appending it as a separate block at the end (the whole point of
+    2026-12-17's fix — see that function's docstring for why the old end-of-doc approach was
+    replaced).
+
+    Returns None (caller must fail safely, never guess) when anchor_text occurs zero times (the
+    doc has since changed, or the model didn't quote verbatim) or more than once (ambiguous —
+    inserting at the wrong occurrence would be worse than not inserting at all).
+
+    Docs API indices count real character positions in the document, not positions in some
+    separately-concatenated string — this walks the same paragraph/textRun structure
+    _read_todo_items() already reads, but keeps each run's real startIndex alongside its text so a
+    position found in the concatenated text can be mapped back to a real index afterward.
+
+    anchor_text is normalized from CRLF to LF, and both anchor_text and the document's own text
+    are normalized for smart-quote variants, before matching (2026-12-18, both found via real,
+    read-only/live tests against the live Career Reference doc):
+    - the model proposes anchors by reading the doc's plain-text export, which uses \\r\\n line
+      endings, but this function reads the doc's structured Docs API content, which never
+      contains \\r at all — an anchor spanning a line break would otherwise never match, for a
+      reason that has nothing to do with whether the model quoted correctly.
+    - Google Docs auto-converts a typed straight apostrophe/quote into a curly one and stores
+      THAT in the document — but the model, even when explicitly told to copy text verbatim,
+      reliably generates a straight apostrophe/quote in its own output rather than reproducing
+      the curly character byte-for-byte. _QUOTE_NORMALIZE_MAP maps both forms to one straight
+      form for comparison only, so this mismatch doesn't masquerade as "the model didn't quote
+      correctly." Every mapped character is exactly one code point to one code point, so applying
+      it to both sides never changes string length — a position found in the normalized text is
+      still the correct position in the real, unnormalized text, and the insertion itself still
+      uses the document's original characters, never the normalized ones.
+    """
+    anchor_text = anchor_text.replace('\r\n', '\n').replace('\r', '\n').translate(_QUOTE_NORMALIZE_MAP)
+    runs = []       # [(text, startIndex), ...] in document order
+    full_text_parts = []
+    for el in doc.get('body', {}).get('content', []):
+        para = el.get('paragraph')
+        if not para:
+            continue
+        for pel in para.get('elements', []):
+            run = pel.get('textRun')
+            content = run.get('content', '') if run else ''
+            if not content:
+                continue
+            runs.append((content, pel.get('startIndex', 0)))
+            full_text_parts.append(content)
+    full_text = ''.join(full_text_parts)
+    full_text_normalized = full_text.translate(_QUOTE_NORMALIZE_MAP)
+
+    if full_text_normalized.count(anchor_text) != 1:
+        return None
+
+    target_pos = full_text_normalized.find(anchor_text) + len(anchor_text)
+    accumulated = 0
+    for content, start_index in runs:
+        if accumulated + len(content) >= target_pos:
+            return start_index + (target_pos - accumulated)
+        accumulated += len(content)
+    return None  # should be unreachable if the count()==1 check above held
+
+
+def _propose_career_doc_edits(qa_pairs: list, existing_bio_text: str, model_key: str = 'sonnet') -> tuple:
     """
     One Claude call: given the candidate's own real answers to interview practice questions and
     their FULL existing Career Reference doc, identify factual material (a specific story,
     metric, skill, or experience) genuinely mentioned in the answers that isn't already
-    represented in the doc — and draft ready-to-append text for just that new material.
+    represented in the doc — and for each, propose exactly where and how it should be woven into
+    the EXISTING document as a small, natural addition (2026-12-17, replacing the original
+    2026-12-01 design's single end-of-doc append — see _propose_career_doc_edits_for_round()'s
+    docstring for why that was clunky enough to need fixing).
 
     Deliberately uses the full bio text, not the short career_summary.md rate_job_fit() switched
     to for cost reasons (2026-10-07) — that fix was correct for a coarse 1-5 fit judgment, but
@@ -4574,9 +4746,30 @@ def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_k
     against a short summary instead would make nearly everything look "new" just because the
     summary omits detail, flooding the doc with material that's already in the full bio.
 
-    Returns (new_material: str, items_added: list[str], usage: dict) — new_material is '' when
-    nothing new was found. Raises on API/config failure, same as every other Claude-calling
-    function here; the caller (_update_career_doc_from_answers()) is what soft-fails.
+    Each proposed edit names an anchor — a short span copied EXACTLY, character-for-character,
+    from the existing document — immediately after which the new material should be inserted.
+    The anchor must be quoted verbatim (same convention _extract_and_match_todo_items() already
+    relies on for its own exact-match lookups) so _find_doc_insert_index() can locate it reliably;
+    a paraphrased anchor can't be found in the real document text at all.
+
+    Each edit also names a source_quote — a short span copied EXACTLY from the candidate's NEW
+    answers (not the existing document) that the proposed insert_text is grounded in. This isn't
+    just a prompt nicety: it's mechanically checked below (source_quote must appear verbatim in
+    qa_text) and any edit that fails the check is dropped before it's ever returned. Added
+    2026-12-18 after a real, live test surfaced exactly the failure mode this guards against —
+    given one short, genuinely new answer against a ~79K-character existing document, the model
+    proposed several edits whose insert_text didn't mention the new answer's content AT ALL and
+    instead quoted OTHER material already sitting elsewhere in the existing document verbatim —
+    i.e. it drifted from "find what's new in the answers" into "find things in the big document
+    that could be rearranged," which must never reach the user as a proposed "new material" edit.
+    Better prompting alone can reduce this but can't guarantee it never recurs, so this is a
+    deterministic, code-level backstop rather than something left to the model to self-police.
+
+    Returns (edits: list[dict], usage: dict) where each edit is
+    {'id', 'anchor_text', 'insert_text', 'summary', 'status': 'pending'} — an empty list when
+    nothing new was found (including when every proposed edit failed the source_quote check).
+    Raises on API/config failure, same as every other Claude-calling function here; the caller
+    (_propose_career_doc_edits_for_round()) is what soft-fails.
     """
     api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
     if not api_key or api_key == 'your-key-here':
@@ -4590,6 +4783,13 @@ def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_k
     system_prompt = (
         "You compare a candidate's interview practice answers against their existing career "
         "reference document and identify genuinely new material worth adding to that document.\n\n"
+        "CRITICAL — your ONLY source of new content is the candidate's NEW answers below. The "
+        "existing document is reference material, provided ONLY so you can check whether "
+        "something is already covered — it is never a source of additional content to propose. "
+        "Never quote, move, duplicate, or rephrase something that is already sitting somewhere "
+        "else in the existing document as if it were new material. If you cannot point to a "
+        "specific sentence in the candidate's NEW answers that a proposed edit comes from, do not "
+        "propose that edit.\n\n"
         "For each answer, check whether its SPECIFIC content (a particular story, named example, "
         "metric, project, or concrete detail) is already captured at that same level of "
         "specificity somewhere in the document. A generic, abstract mention elsewhere in the "
@@ -4600,14 +4800,29 @@ def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_k
         "something as already covered when a comparably specific example already exists for that "
         "same point — not when the answer is itself too vague or generic to add any real detail "
         "beyond what's already there.\n\n"
-        "For anything that is new, draft it as concise, ready-to-paste text in the same plain, "
-        "factual voice the document already uses — a statement of what the candidate did and "
-        "what happened, not a restatement of the interview question or a narrative framed around "
-        "'the candidate said.' Never invent or embellish anything beyond what the answer actually "
-        "states.\n\n"
-        "Respond in exactly this format:\n"
-        "<new_material>\n(ready-to-append text, or leave this empty if nothing new)\n</new_material>\n"
-        "<items_added>\n(one short line per distinct new item, or the single word NONE)\n</items_added>"
+        "For each genuinely new item, propose a small, natural edit to the EXISTING document — "
+        "never a new heading, section, or dated log entry. Pick the existing paragraph or bullet "
+        "the new material most closely belongs with, then:\n"
+        "- source_quote: copy a short span of text EXACTLY, character-for-character, from the "
+        "candidate's NEW answers above (not the existing document) — the specific statement this "
+        "edit is grounded in. This must be copied verbatim from an answer; it is checked against "
+        "the actual answer text, and the edit is discarded entirely if it doesn't match.\n"
+        "- anchor: copy a short span of text EXACTLY, character-for-character, from the existing "
+        "document — ending right where the new material should be inserted (e.g. the end of the "
+        "sentence or clause it should follow). This must be copied verbatim or it cannot be "
+        "located in the real document.\n"
+        "- insert_text: the new text to insert immediately after the anchor, written so it reads "
+        "as a natural continuation at that exact spot — matching the document's existing voice, "
+        "and including whatever leading space or punctuation is needed to flow correctly right "
+        "after the anchor (e.g. starting with a space and a lowercase connector, or a period and "
+        "a new sentence, whichever actually fits). Never invent or embellish anything beyond what "
+        "the answer actually states, and never pull in phrasing from elsewhere in the existing "
+        "document.\n"
+        "- summary: one short, plain-English line describing what this adds, for someone "
+        "reviewing a list of proposed changes without reading the full document.\n\n"
+        "Respond with one <edit> block per distinct new fact:\n"
+        "<edit>\n<source_quote>...</source_quote>\n<anchor>...</anchor>\n<insert_text>...</insert_text>\n<summary>...</summary>\n</edit>\n\n"
+        "If nothing in the answers is genuinely new, respond with no <edit> blocks at all."
     )
     user_message = (
         f"## Existing Career Reference Document\n{existing_bio_text}\n\n---\n\n"
@@ -4622,55 +4837,76 @@ def _extract_new_career_material(qa_pairs: list, existing_bio_text: str, model_k
     )
     text = message.content[0].text
 
-    def extract(tag):
-        m = re.search(rf'<{tag}>(.*?)</{tag}>', text, re.DOTALL)
+    def extract(tag, block):
+        m = re.search(rf'<{tag}>(.*?)</{tag}>', block, re.DOTALL)
         return m.group(1).strip() if m else ''
 
-    new_material = extract('new_material')
-    items_raw = extract('items_added')
-    items_added = [
-        line.strip('- ').strip() for line in items_raw.splitlines()
-        if line.strip() and line.strip().upper() != 'NONE'
-    ]
-    return new_material, items_added, _usage_dict(message)
+    edits = []
+    for block in re.findall(r'<edit>(.*?)</edit>', text, re.DOTALL):
+        source_quote = extract('source_quote', block)
+        anchor = extract('anchor', block)
+        insert_text = extract('insert_text', block)
+        summary = extract('summary', block)
+        if not anchor or not insert_text:
+            continue  # malformed block — skip rather than propose an edit with no real content
+        # Mechanical grounding check (2026-12-18, see this function's docstring for the real
+        # failure it caught live) — a missing or unverifiable source_quote means this edit cannot
+        # be shown to have come from the candidate's actual answers, so it's dropped outright
+        # rather than surfaced for review. Deliberately not soft — a bad proposal silently shown
+        # to the user as "new material" is worse than an edit that goes missing here.
+        if not source_quote or source_quote not in qa_text:
+            print(f"  [career-doc] Dropped ungrounded proposed edit (source_quote not found in answers): {summary or insert_text[:60]!r}")
+            continue
+        edits.append({
+            'id':          str(uuid.uuid4()),
+            'anchor_text': anchor,
+            'insert_text': insert_text,
+            'summary':     summary or insert_text,
+            'status':      'pending',
+        })
+
+    return edits, _usage_dict(message)
 
 
-def _update_career_doc_from_answers(qa_pairs: list, existing_bio_text: str, settings: dict,
-                                     model_key: str = 'sonnet') -> dict:
+def _propose_career_doc_edits_for_round(qa_pairs: list, existing_bio_text: str, settings: dict,
+                                         model_key: str = 'sonnet') -> dict:
     """
-    After the user submits practice answers for an interview round (2026-12-01), checks whether
-    any of the real factual content in those answers is genuinely new material for the Career
-    Reference doc — and if so, appends it there directly via the Docs API. Soft-fails exactly
-    like every other Google-Doc step in this app (_update_todo_doc() is the closest sibling): a
-    missing doc, missing auth, or API error is caught and logged, never blocks the answer
-    grading itself from succeeding.
+    After the user submits practice answers for an interview round, checks whether any of the
+    real factual content in those answers is genuinely new material for the Career Reference
+    doc — and if so, proposes it as a list of reviewable edits (2026-12-17, "Interview Debrief" —
+    user-specified fix for the original 2026-12-01 design, which auto-applied new material as an
+    "## Interview Prep Answers — {date}" block appended to the end of the doc: clunky, broke the
+    doc's formatting, and gave the user no say before the write happened). Now this function only
+    PROPOSES edits — nothing is written to the Google Doc here; each edit sits as 'pending' until
+    the user clicks Update (applies it — see api_apply_career_doc_edit()) or Ignore (discards it —
+    see api_ignore_career_doc_edit()) on the Interview detail page.
 
-    Returns {'added': bool, 'items_added': [str, ...], 'reason': str, 'usage': dict} — 'reason'
-    is set whenever nothing was added (no doc configured, no answers submitted, no new material
-    found, or an error), so the UI always has something informative to show.
+    Soft-fails exactly like every other Google-Doc step in this app (_update_todo_doc() is the
+    closest sibling): a missing doc, missing auth, or API error is caught and logged, never blocks
+    the answer grading itself from succeeding.
+
+    Returns {'proposed_edits': [...], 'reason': str, 'usage': dict} — 'reason' is set whenever no
+    edits were proposed (no doc configured, no answers submitted, no new material found, or an
+    error), so the UI always has something informative to show.
     """
-    result = {'added': False, 'items_added': [], 'reason': '', 'usage': {}}
+    result = {'proposed_edits': [], 'reason': '', 'usage': {}}
     if not qa_pairs:
         result['reason'] = 'No answers submitted.'
         return result
     try:
-        doc_id = _career_doc_id(settings)
+        _career_doc_id(settings)  # just validates a doc is configured before spending the call
     except ValueError as e:
         result['reason'] = str(e)
         return result
     try:
-        new_material, items_added, usage = _extract_new_career_material(qa_pairs, existing_bio_text, model_key)
+        edits, usage = _propose_career_doc_edits(qa_pairs, existing_bio_text, model_key)
         result['usage'] = usage
-        if not new_material.strip():
+        result['proposed_edits'] = edits
+        if not edits:
             result['reason'] = "No new material found — your answers matched what's already in the doc."
-            return result
-        heading = f"## Interview Prep Answers — {datetime.now().strftime('%B %d, %Y')}"
-        _append_to_gdoc(doc_id, heading, new_material)
-        result['added'] = True
-        result['items_added'] = items_added
     except Exception as e:
-        print(f"  [career-doc] Could not update career reference doc: {e}")
-        result['reason'] = f'Error updating career reference doc: {e}'
+        print(f"  [career-doc] Could not propose career reference doc edits: {e}")
+        result['reason'] = f'Error proposing career reference doc edits: {e}'
     return result
 
 
@@ -4933,6 +5169,19 @@ RESUME_TARGET_PAGES = 2
 DEFAULT_PDF_CHARS_PER_LINE = 95
 DEFAULT_PDF_LINES_PER_PAGE = 45
 
+# Fixed lines the filled template wraps around {{COVER_LETTER}} that _estimate_line_count() never
+# saw, because it only ever measured the COVER_LETTER section text itself (2026-12-19 — found via
+# a real, live comparison against two applications that both estimated under 1.0 pages but
+# actually overflowed in the rendered PDF). Counted directly from the real resume template doc:
+# a blank line, {{TODAY}}, a blank line, "Hello,", a blank line (5 lines before the placeholder) +
+# a blank line, "Sincerely,", "Kevin Sweeney", three blank lines (6 lines after) = 11 total.
+# Re-counted 2026-12-20 after the user tightened the template (removed one leading blank line
+# before {{TODAY}} — was 12, now 11). Hand-counted, not derived from the template
+# programmatically — same "observe and hand-tune" approach DEFAULT_PDF_CHARS_PER_LINE/
+# DEFAULT_PDF_LINES_PER_PAGE already use; revisit this number if the template's surrounding
+# structure ever changes again.
+COVER_LETTER_TEMPLATE_OVERHEAD_LINES = 11
+
 
 def _estimate_line_count(text: str, chars_per_line: int) -> int:
     """Rough, tunable line-count estimate: each existing line in the text wraps independently at
@@ -4952,10 +5201,16 @@ def _estimate_line_count(text: str, chars_per_line: int) -> int:
 def _estimate_pdf_lengths(sections: dict, settings: dict) -> dict:
     """Live cover-letter/resume length estimate for the Application detail page — see the module
     note above this function for why this is computed on every read rather than stored once at
-    generation time."""
+    generation time.
+
+    cover_letter_lines includes COVER_LETTER_TEMPLATE_OVERHEAD_LINES on top of the section text's
+    own line count (2026-12-19 fix — see that constant's comment) — the fixed date/greeting/
+    signature lines the real filled template wraps around the cover letter body take up real page
+    space too, and omitting them is exactly what let two real applications show under-1.0-page
+    estimates while actually overflowing onto a second page."""
     chars_per_line = settings.get('pdf_chars_per_line') or DEFAULT_PDF_CHARS_PER_LINE
     lines_per_page = settings.get('pdf_lines_per_page') or DEFAULT_PDF_LINES_PER_PAGE
-    cover_letter_lines = _estimate_line_count(sections.get('COVER_LETTER', ''), chars_per_line)
+    cover_letter_lines = _estimate_line_count(sections.get('COVER_LETTER', ''), chars_per_line) + COVER_LETTER_TEMPLATE_OVERHEAD_LINES
     resume_lines = sum(
         _estimate_line_count(sections.get(key, ''), chars_per_line) for key in RESUME_BULLET_SECTION_KEYS
     )
@@ -5390,10 +5645,12 @@ def api_evaluate_interview_answers(app_id, round_id):
     that question in interview_prep.json, so they survive a page reload exactly like everything
     else interview-prep already persists.
 
-    Also tries to fold any genuinely new career material surfaced in the answers back into the
-    Career Reference doc (see _update_career_doc_from_answers()) — soft-fails independently of
-    the grading step, so a missing/unconfigured doc never blocks getting feedback on the answers
-    themselves.
+    Also proposes any genuinely new career material surfaced in the answers as reviewable
+    "Interview Debrief" edits to the Career Reference doc (see
+    _propose_career_doc_edits_for_round()) — nothing is written to the doc here; each edit sits
+    pending until the user applies or ignores it via api_apply_career_doc_edit() /
+    api_ignore_career_doc_edit(). Soft-fails independently of the grading step, so a
+    missing/unconfigured doc never blocks getting feedback on the answers themselves.
 
     Body: {"answers": [str, ...]} — aligned by index to this round's questions list. A blank
     entry for a question the user left unanswered is skipped, keeping whatever answer/feedback
@@ -5453,7 +5710,7 @@ def api_evaluate_interview_answers(app_id, round_id):
 
     round_['answers_submitted_at'] = datetime.now().strftime('%B %d, %Y %I:%M %p')
 
-    career_doc_update = _update_career_doc_from_answers(qa_pairs_for_doc, career_docs.get('bio.md', ''), settings, model_key)
+    career_doc_update = _propose_career_doc_edits_for_round(qa_pairs_for_doc, career_docs.get('bio.md', ''), settings, model_key)
     round_['career_doc_update'] = career_doc_update
     _record_usage(career_doc_update.get('usage'), model_key)
 
@@ -5464,6 +5721,95 @@ def api_evaluate_interview_answers(app_id, round_id):
         save_data(data)
 
     return jsonify({'ok': True, 'interview': round_, 'errors': errors})
+
+
+def _resolve_interview_round(app_id: str, round_id: str):
+    """
+    Shared (folder, interviews, round_index) lookup for the two Interview Debrief edit-review
+    routes below. Returns None on any miss so callers 404 with their own message, same convention
+    _resolve_application_folder() already follows.
+    """
+    entry = _resolve_application_folder(app_id)
+    if not entry:
+        return None
+    folder = entry['folder']
+    if not os.path.isfile(os.path.join(folder, 'interview_prep.json')):
+        return None
+    interviews = _read_interview_prep(folder)
+    idx = next((i for i, r in enumerate(interviews) if r['id'] == round_id), None)
+    if idx is None:
+        return None
+    return folder, interviews, idx
+
+
+@app.route('/api/applications/<app_id>/interview/<round_id>/career-doc-edit/<edit_id>/apply', methods=['POST'])
+def api_apply_career_doc_edit(app_id, round_id, edit_id):
+    """
+    Interview Debrief — apply one specific proposed Career Reference doc edit (2026-12-17,
+    user-specified: "Update" button per proposed edit). Unlike the original 2026-12-01 design,
+    nothing gets written to the doc until the user takes this explicit action on this specific
+    edit; everything else proposed alongside it stays untouched.
+
+    Re-fetches the doc and re-locates the anchor text fresh on every call (never caches an index
+    from proposal time) — same "always read current state before writing" principle
+    _write_todo_table() already follows — so a doc the user has since edited by hand is respected
+    rather than silently corrupted by a stale position. If the anchor can no longer be found
+    uniquely (doc changed, or the model's quote wasn't truly verbatim), the edit stays 'pending'
+    and a clear error is returned instead of guessing at an insertion point.
+    """
+    found = _resolve_interview_round(app_id, round_id)
+    if not found:
+        return jsonify({'error': 'Interview round not found'}), 404
+    folder, interviews, idx = found
+    round_ = interviews[idx]
+    edits = round_.get('career_doc_update', {}).get('proposed_edits', [])
+    edit_idx = next((i for i, e in enumerate(edits) if e['id'] == edit_id), None)
+    if edit_idx is None:
+        return jsonify({'error': 'Proposed edit not found'}), 404
+    edit = edits[edit_idx]
+    if edit['status'] != 'pending':
+        return jsonify({'error': f"This edit was already {edit['status']}."}), 400
+
+    data = load_data()
+    settings = data.get('settings', {})
+    try:
+        doc_id = _career_doc_id(settings)
+        docs = _docs_service()
+        doc = docs.documents().get(documentId=doc_id).execute()
+        insert_index = _find_doc_insert_index(doc, edit['anchor_text'])
+        if insert_index is None:
+            return jsonify({'error': "Couldn't find that exact spot in the doc anymore — it may "
+                                      "have changed since this was proposed. Try regenerating "
+                                      "this debrief, or ignore this edit and add it yourself."}), 409
+        docs.documents().batchUpdate(documentId=doc_id, body={
+            'requests': [{'insertText': {'location': {'index': insert_index}, 'text': edit['insert_text']}}],
+        }).execute()
+    except Exception as e:
+        return jsonify({'error': f'Could not apply edit: {e}'}), 500
+
+    edit['status'] = 'applied'
+    edit['applied_at'] = datetime.now().strftime('%B %d, %Y %I:%M %p')
+    _write_interview_prep(folder, interviews)
+    return jsonify({'ok': True, 'edit': edit})
+
+
+@app.route('/api/applications/<app_id>/interview/<round_id>/career-doc-edit/<edit_id>/ignore', methods=['POST'])
+def api_ignore_career_doc_edit(app_id, round_id, edit_id):
+    """Interview Debrief — discard one proposed edit (2026-12-17, user-specified: "Ignore" button
+    per proposed edit). Never touches the Google Doc — just marks the edit so it stops showing as
+    pending review."""
+    found = _resolve_interview_round(app_id, round_id)
+    if not found:
+        return jsonify({'error': 'Interview round not found'}), 404
+    folder, interviews, idx = found
+    edits = interviews[idx].get('career_doc_update', {}).get('proposed_edits', [])
+    edit_idx = next((i for i, e in enumerate(edits) if e['id'] == edit_id), None)
+    if edit_idx is None:
+        return jsonify({'error': 'Proposed edit not found'}), 404
+
+    edits[edit_idx]['status'] = 'ignored'
+    _write_interview_prep(folder, interviews)
+    return jsonify({'ok': True, 'edit': edits[edit_idx]})
 
 
 def list_interviews() -> list:
@@ -6287,30 +6633,59 @@ def api_get_audit_log():
     avg_quality_rating is computed only over entries the user has actually rated (POST
     /api/applications/<id>/rate) — unrated entries (quality_rating: None, the default for every
     new generation) don't drag the average toward 0 or get counted in `rated_count`.
+
+    Also returns a second rollup, by_audit_model (2026-12-16, user-specified) — same shape,
+    grouped by which model did the rules-check-and-rewrite pass instead of which model drafted,
+    for the Sonnet-vs-Fable cover-letter-rewrite A/B test (see AB_TEST_AUDIT_MODELS /
+    settings.audit_ab_test). Adds interview_rate: the fraction of that model's applications that
+    have since moved into Interviews (interview_prep.json present) — cross-referenced against
+    list_interviews() by application_id, since that's not something _log_audit_result() itself
+    could know at generation time.
     """
     data = load_data()
     log = data.get('audit_log', [])
+    interview_app_ids = {i['id'] for i in list_interviews()}
 
     by_model = {}
+    by_audit_model = {}
     for entry in log:
-        mk = entry.get('generation_model') or 'unknown'
-        bucket = by_model.setdefault(mk, {
+        rating = entry.get('quality_rating')
+        is_interview = entry.get('application_id') in interview_app_ids
+
+        bucket = by_model.setdefault(entry.get('generation_model') or 'unknown', {
             'generations': 0, 'total_rules': 0, 'violated_count': 0,
-            'rated_count': 0, 'rating_sum': 0,
+            'rated_count': 0, 'rating_sum': 0, 'interview_count': 0,
         })
         bucket['generations'] += 1
         bucket['total_rules'] += entry.get('total_rules', 0)
         bucket['violated_count'] += entry.get('violated_count', 0)
-        rating = entry.get('quality_rating')
         if rating is not None:
             bucket['rated_count'] += 1
             bucket['rating_sum'] += rating
+        if is_interview:
+            bucket['interview_count'] += 1
+
+        audit_bucket = by_audit_model.setdefault(entry.get('audit_model') or 'unknown', {
+            'generations': 0, 'rated_count': 0, 'rating_sum': 0, 'interview_count': 0,
+        })
+        audit_bucket['generations'] += 1
+        if rating is not None:
+            audit_bucket['rated_count'] += 1
+            audit_bucket['rating_sum'] += rating
+        if is_interview:
+            audit_bucket['interview_count'] += 1
+
     for bucket in by_model.values():
         bucket['violation_rate'] = round(bucket['violated_count'] / bucket['total_rules'], 4) if bucket['total_rules'] else None
         bucket['avg_quality_rating'] = round(bucket['rating_sum'] / bucket['rated_count'], 2) if bucket['rated_count'] else None
+        bucket['interview_rate'] = round(bucket['interview_count'] / bucket['generations'], 4) if bucket['generations'] else None
         del bucket['rating_sum']  # internal accumulator only, not meaningful to the frontend
+    for bucket in by_audit_model.values():
+        bucket['avg_quality_rating'] = round(bucket['rating_sum'] / bucket['rated_count'], 2) if bucket['rated_count'] else None
+        bucket['interview_rate'] = round(bucket['interview_count'] / bucket['generations'], 4) if bucket['generations'] else None
+        del bucket['rating_sum']
 
-    return jsonify({'log': list(reversed(log)), 'by_model': by_model})
+    return jsonify({'log': list(reversed(log)), 'by_model': by_model, 'by_audit_model': by_audit_model})
 
 
 def save_application_docs(job: dict, docs: dict, job_description: str = '', settings: dict = None,
@@ -7030,6 +7405,27 @@ def _release_generation_lock(company: str, title: str) -> None:
         _generation_locks.discard(key)
 
 
+AB_TEST_AUDIT_MODELS = ('sonnet', 'fable')  # the two arms of the current cover-letter-rewrite
+                                             # A/B test (2026-12-16, user-specified) — which model
+                                             # does the rules-check-and-rewrite pass, chosen
+                                             # randomly 50/50 per generation when
+                                             # settings.audit_ab_test is on, instead of the fixed
+                                             # Cover Letter Audit Model setting. Which model got
+                                             # picked is already durably recorded per application
+                                             # via _log_audit_result()'s 'audit_model' field — no
+                                             # new field needed, just a new way of choosing it.
+
+
+def _resolve_audit_model_key(settings: dict) -> str:
+    """Shared by api_generate_application()/api_generate_adhoc(): settings.audit_ab_test on means
+    ignore the standing Cover Letter Audit Model setting and pick randomly between
+    AB_TEST_AUDIT_MODELS for this one generation instead — see that constant's comment for why
+    this needs no separate result-tracking field."""
+    if settings.get('audit_ab_test'):
+        return random.choice(AB_TEST_AUDIT_MODELS)
+    return settings.get('audit_model', 'opus')
+
+
 @app.route('/api/jobs/<job_id>/generate', methods=['POST'])
 def api_generate_application(job_id):
     """Generate cover letter + resume for a job using the Anthropic API."""
@@ -7058,12 +7454,14 @@ def api_generate_application(job_id):
 
         # 3. Generate via Anthropic API
         additional_instructions = body.get('additional_instructions', '')
-        audit_model_key = settings.get('audit_model', 'opus')
+        audit_model_key = _resolve_audit_model_key(settings)
         result = generate_application_docs(job, job_description, career_docs, model_key,
                                             additional_instructions=additional_instructions,
                                             audit_model_key=audit_model_key,
                                             pdf_chars_per_line=settings.get('pdf_chars_per_line'),
-                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'))
+                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'),
+                                            collect_todo_feedback=settings.get('todo_enabled', True),
+                                            audit_lines_per_page=settings.get('audit_lines_per_page'))
 
         # Defaults to applied (2026-10-13, user-specified: "I apply to most after generating
         # documents") — generate-adhoc already defaulted this to True; a tracked job's record
@@ -7168,12 +7566,14 @@ def api_generate_adhoc():
             save_data(data)
 
         additional_instructions = body.get('additional_instructions', '')
-        audit_model_key = settings.get('audit_model', 'opus')
+        audit_model_key = _resolve_audit_model_key(settings)
         result = generate_application_docs(synthetic_job, job_description, career_docs, model_key,
                                             additional_instructions=additional_instructions,
                                             audit_model_key=audit_model_key,
                                             pdf_chars_per_line=settings.get('pdf_chars_per_line'),
-                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'))
+                                            pdf_lines_per_page=settings.get('pdf_lines_per_page'),
+                                            collect_todo_feedback=settings.get('todo_enabled', True),
+                                            audit_lines_per_page=settings.get('audit_lines_per_page'))
         file_paths = save_application_docs(synthetic_job, result, job_description, settings,
                                             additional_instructions=additional_instructions)
         # save_application_docs() mutates synthetic_job['token_usage'] in place. Only reaches
