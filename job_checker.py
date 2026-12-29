@@ -3433,6 +3433,38 @@ def _usage_dict(message) -> dict:
     return {'input_tokens': message.usage.input_tokens, 'output_tokens': message.usage.output_tokens}
 
 
+def _thinking_kwargs(model_key: str) -> dict:
+    """
+    Shared by audit_cover_letter() and generate_application_docs()'s Anthropic branches — both
+    need thinking disabled (see either function's own docstring: Claude Opus 5 runs adaptive
+    thinking by default when `thinking` is omitted, putting a ThinkingBlock first in
+    message.content that broke the old blind `message.content[0].text` read). Claude Fable 5 has
+    the OPPOSITE requirement: it rejects thinking: {'type': 'disabled'} outright with a 400
+    ("not supported for this model... use thinking.type.adaptive"). Found 2026-12-23 via a real
+    live application (Zillow, Senior Product Manager) — every audit call that randomly selected
+    Fable as the audit model (see AB_TEST_AUDIT_MODELS) was throwing this 400 immediately, caught
+    silently by the outer except-and-keep-unaudited-draft handling, so the entire Fable arm of
+    the cover-letter-rewrite A/B test had been producing zero real audit data this whole
+    time — confirmed zero 'fable' entries in data['audit_log'] despite real generations having
+    used it. Fable still needs a thinking mode selected, so it gets 'adaptive' with effort 'low'
+    (minimizes the extra thinking tokens/latency, per the API's own error message suggestion)
+    instead of 'disabled'.
+    """
+    if model_key == 'fable':
+        return {'thinking': {'type': 'adaptive'}, 'output_config': {'effort': 'low'}}
+    return {'thinking': {'type': 'disabled'}}
+
+
+def _text_from_message(message) -> str:
+    """First real text block's content from an Anthropic response — robust against a leading
+    ThinkingBlock (Fable 5 always emits one even at low effort; Opus 5 used to before
+    _thinking_kwargs() disabled it) rather than blindly assuming content[0] is text."""
+    for block in message.content:
+        if hasattr(block, 'text'):
+            return block.text
+    return ''
+
+
 def _add_token_usage(job: dict, part: str, usage: dict, model_key: str = '') -> None:
     """
     Accumulate Claude API token usage onto a job record, broken out by which part of the
@@ -3954,10 +3986,15 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
     iteration that already re-calls this function with the previous pass's corrected_cover_letter
     naturally gets a freshly remeasured length for free, with no new mechanism needed.
 
-    Returns {'rule_results': [...], 'corrected_cover_letter': str, 'usage': {...}}.
+    Returns {'rule_results': [...], 'corrected_cover_letter': str, 'usage': {...}, 'error': str}.
     corrected_cover_letter falls back to the original cover_letter (and rule_results to []) if the
     response couldn't be parsed for any reason — a failed audit must never destroy a perfectly
-    good draft.
+    good draft. 'error' (2026-12-23) is '' on a real success and the exception message on any
+    failure (the API call itself, or parsing its response) — this is what lets a caller tell "the
+    model found zero violations" apart from "the audit never actually ran," which otherwise look
+    identical (rule_results: [] either way). See this function's own try/except for the real bug
+    that made this necessary: every call that randomly selected Fable 5 as the audit model (see
+    AB_TEST_AUDIT_MODELS) threw a 400 here, invisible anywhere except a server.log print.
 
     model_key (2026-09-22) may also be a GEMINI_MODELS or OPENAI_MODELS key, dispatching to
     _call_gemini()/_call_openai() instead of Anthropic — same <rules>/<audit_procedure> prompt
@@ -3993,51 +4030,60 @@ def audit_cover_letter(cover_letter: str, career_docs: dict, model_key: str = 'o
     # silently vanish just because the user hasn't configured <rules>/<audit_procedure> content.
     audit_instructions = length_instruction + _extract_audit_sections(career_docs.get('instructions.md', ''))
 
-    if model_key in GEMINI_MODELS:
-        response_text, usage = _call_gemini(model_key, audit_instructions, cover_letter, max_output_tokens=6000)
-    elif model_key in OPENAI_MODELS:
-        response_text, usage = _call_openai(model_key, audit_instructions, cover_letter, max_output_tokens=6000)
-    else:
-        api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
-        if not api_key or api_key == 'your-key-here':
-            raise RuntimeError('ANTHROPIC_API_KEY not set')
-        if not HAS_ANTHROPIC:
-            raise RuntimeError('anthropic package not installed')
+    # Wrapped in try/except (2026-12-23, user-specified: "is there a way to prevent silent
+    # errors like this in the future" — a real, confirmed bug where every audit call that
+    # randomly selected Fable as the audit model threw a 400 here, caught only by the CALLER's
+    # much broader try/except around the whole retry loop, which just printed and moved on — so
+    # a real error and a genuine "zero violations found" both ended up as the exact same
+    # rule_results: [] / audit_total_rules: 0, indistinguishable anywhere in the stored data or
+    # the UI. Catching it here instead means this function's return shape ALWAYS includes a real
+    # 'error' field (empty string on success) — the caller and the UI can now tell "the model
+    # found nothing to flag" apart from "the call itself failed" instead of guessing.
+    try:
+        if model_key in GEMINI_MODELS:
+            response_text, usage = _call_gemini(model_key, audit_instructions, cover_letter, max_output_tokens=6000)
+        elif model_key in OPENAI_MODELS:
+            response_text, usage = _call_openai(model_key, audit_instructions, cover_letter, max_output_tokens=6000)
+        else:
+            api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
+            if not api_key or api_key == 'your-key-here':
+                raise RuntimeError('ANTHROPIC_API_KEY not set')
+            if not HAS_ANTHROPIC:
+                raise RuntimeError('anthropic package not installed')
 
-        model = MODELS.get(model_key, MODELS['sonnet'])
-        client = anthropic_sdk.Anthropic(api_key=api_key)
+            model = MODELS.get(model_key, MODELS['sonnet'])
+            client = anthropic_sdk.Anthropic(api_key=api_key)
 
-        # thinking explicitly disabled (2026-09-21, real bug found via a live __TEST__
-        # generation): Claude Opus 5 — the default audit model — runs adaptive thinking when
-        # `thinking` is omitted, unlike every other model this app calls. That put a
-        # ThinkingBlock at message.content[0], and `.text` below crashed with 'ThinkingBlock'
-        # object has no attribute 'text' — silently swallowed by this function's own
-        # except-and-fall-back-to-original-draft handling, so every audit pass had been failing
-        # without any visible error since 'opus' became the audit default. This call was never
-        # designed to parse a leading thinking block (its system prompt asks for a fixed JSON
-        # shape, not reasoning), so disabling thinking is the correct fix, not just a workaround
-        # — it also avoids paying for thinking tokens this call never wanted. Accepted at this
-        # call's default effort (high); would 400 at xhigh/max.
-        message = client.messages.create(
-            model=model,
-            max_tokens=6000,
-            system=audit_instructions,
-            thinking={'type': 'disabled'},
-            messages=[{'role': 'user', 'content': cover_letter}],
-        )
-        usage = _usage_dict(message)
-        response_text = message.content[0].text
+            # thinking disabled by default, adaptive for Fable — see _thinking_kwargs() docstring
+            # for the real bug this guards against (Opus 5 needs it disabled, Fable 5 rejects
+            # disabled outright). This call was never designed to parse a leading thinking block
+            # (its system prompt asks for a fixed JSON shape, not reasoning) — _text_from_message()
+            # finds the real text block regardless of whether one precedes it.
+            message = client.messages.create(
+                model=model,
+                max_tokens=6000,
+                system=audit_instructions,
+                messages=[{'role': 'user', 'content': cover_letter}],
+                **_thinking_kwargs(model_key),
+            )
+            usage = _usage_dict(message)
+            response_text = _text_from_message(message)
+    except Exception as e:
+        print(f'  [audit] Audit API call failed, keeping unaudited draft: {e}')
+        return {'rule_results': [], 'corrected_cover_letter': cover_letter,
+                'usage': {'input_tokens': 0, 'output_tokens': 0}, 'error': str(e)}
 
     try:
         rule_results, corrected = _parse_audit_response(response_text)
     except Exception as e:
         print(f'  [audit] Could not parse audit response: {e}')
-        return {'rule_results': [], 'corrected_cover_letter': cover_letter, 'usage': usage}
+        return {'rule_results': [], 'corrected_cover_letter': cover_letter, 'usage': usage, 'error': str(e)}
 
     return {
         'rule_results': rule_results,
         'corrected_cover_letter': corrected.strip() or cover_letter,
         'usage': usage,
+        'error': '',
     }
 
 
@@ -4185,21 +4231,19 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
         model = MODELS.get(model_key, MODELS['sonnet'])
         client = anthropic_sdk.Anthropic(api_key=api_key)
 
-        # thinking explicitly disabled (2026-09-21) — same fix, same reason, as
-        # audit_cover_letter(): Claude Opus 5 runs adaptive thinking by default when `thinking`
-        # is omitted, which would put a ThinkingBlock at message.content[0] and crash the `.text`
-        # read below exactly like it did for the audit call. This call's response format (fixed
-        # XML tags) was never designed around a leading thinking block, so disabling it is
-        # correct, not a workaround. Accepted at this call's default effort (high); would 400 at
-        # xhigh/max.
+        # thinking disabled by default, adaptive for Fable — see _thinking_kwargs() docstring
+        # (same real bug as audit_cover_letter(): Opus 5 needs it disabled, Fable 5 rejects
+        # disabled outright with a 400). This call's response format (fixed XML tags) was never
+        # designed around a leading thinking block — _text_from_message() finds the real text
+        # block regardless of whether one precedes it.
         message = client.messages.create(
             model=model,
             max_tokens=4096,
             system=system_prompt,
-            thinking={'type': 'disabled'},
             messages=[{'role': 'user', 'content': user_message}],
+            **_thinking_kwargs(model_key),
         )
-        response_text = message.content[0].text
+        response_text = _text_from_message(message)
         usage = {'input_tokens': message.usage.input_tokens, 'output_tokens': message.usage.output_tokens}
 
     def extract(tag):
@@ -4314,6 +4358,7 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
     # each tagged with its own real model_key.
     rule_results = []
     audit_usage = {'input_tokens': 0, 'output_tokens': 0}
+    audit_error = ''
     effective_audit_model_key = audit_model_key or 'opus'
     effective_audit_lines_per_page = audit_lines_per_page or pdf_lines_per_page
     try:
@@ -4324,12 +4369,24 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
             rule_results = audit_result['rule_results']
             audit_usage['input_tokens'] += audit_result['usage']['input_tokens']
             audit_usage['output_tokens'] += audit_result['usage']['output_tokens']
+            # Stop immediately on a real error (2026-12-23) — audit_cover_letter() now always
+            # tells us whether it actually ran (see its own docstring/the real Fable bug this
+            # fixes), and retrying the exact same failing call MAX_AUDIT_PASSES times wastes a
+            # real API call on something that will fail identically every time (a 400 from an
+            # unsupported parameter isn't going to succeed on attempt 2).
+            if audit_result['error']:
+                audit_error = audit_result['error']
+                break
             if not any(r['violated'] for r in rule_results):
                 break
         if rule_results:
             print('  [audit] ' + _format_audit_report(rule_results).replace('\n', '\n  '))
     except Exception as e:
+        # Backstop only — audit_cover_letter() itself now catches its own failures (see above),
+        # so this should rarely fire; kept in case something outside that function's own try/except
+        # throws (e.g. a KeyError from an unexpected response shape this wasn't written to catch).
         print(f'  [audit] Cover letter audit call failed, keeping unaudited draft: {e}')
+        audit_error = audit_error or str(e)
 
     # Deterministic last-resort net for the em/en dash rules specifically (2026-09-03) — every
     # other rule in <rules> is a judgment call only a model can make, but "does this exact
@@ -4364,6 +4421,7 @@ def generate_application_docs(job: dict, job_description: str, career_docs: dict
         'audit_model_key': effective_audit_model_key,
         'usage': usage,
         'audit_usage': audit_usage,
+        'audit_error': audit_error,
     }
 
 
@@ -5124,6 +5182,7 @@ def _load_application_content(folder: str, date_str: str) -> dict:
             'audit_model':      saved.get('audit_model', ''),
             'audit_total_rules':    saved.get('audit_total_rules'),
             'audit_violated_count': saved.get('audit_violated_count'),
+            'audit_error':          saved.get('audit_error', ''),
             'quality_rating':       saved.get('quality_rating'),
             'additional_instructions': saved.get('additional_instructions', ''),
             'job_description': job_description,
@@ -5144,7 +5203,7 @@ def _load_application_content(folder: str, date_str: str) -> dict:
         'cover_letter': cover_letter, 'sections': {}, 'feedback': '', 'contact': {},
         'generated_at': date_str, 'google_doc_url': '', 'todo_changes': None,
         'generation_model': '', 'audit_model': '',
-        'audit_total_rules': None, 'audit_violated_count': None, 'quality_rating': None,
+        'audit_total_rules': None, 'audit_violated_count': None, 'audit_error': '', 'quality_rating': None,
         'additional_instructions': '', 'job_description': job_description,
         'is_applied': None, 'applied_at': None,
     }
@@ -5844,7 +5903,8 @@ def list_interviews() -> list:
         # could beat an earlier November one. Confirmed for real against Deepgram's two rounds
         # (Oct 21 and Nov 2) — the Oct 21 string was being picked as "latest" even though Nov 2
         # is the real most recent one. Fixed by parsing each round's real datetime
-        # (_parse_application_generated_at(), the same shared parser api_get_job_funnel() uses)
+        # (_parse_application_generated_at(), a shared parser used wherever an application's or
+        # interview round's own date string needs real chronological comparison)
         # and maxing on that instead; an unparseable/blank date sorts as the oldest possible
         # value rather than crashing or silently winning a lexical comparison it shouldn't.
         latest_round = max(
@@ -6420,62 +6480,6 @@ def _parse_application_generated_at(generated_at: str):
     return None
 
 
-@app.route('/api/job-funnel', methods=['GET'])
-def api_get_job_funnel():
-    """
-    Job pipeline funnel for the Data area's Sankey diagram (2026-09-28, user-specified), capped
-    to the last 30 days for ALL THREE stages (2026-09-28, real bug found the same day this
-    shipped: 'screened' was already implicitly capped to ~30 days by the unrelated
-    JOB_RETENTION_DAYS job-record purge, but 'applied'/'interviewed' were all-time totals sourced
-    from disk, which never gets purged — over half of real tracked applications turned out to be
-    older than 30 days, making the funnel compare a 30-day rolling count against an all-time one
-    and inflating the apparent conversion rate). All three now use the same explicit 30-day
-    window, computed here rather than relying on the job-purge side effect, so this stays correct
-    even if JOB_RETENTION_DAYS ever changes.
-
-    This is NOT lifetime data — it explicitly can't be, since data['jobs'] only ever holds the
-    last 30 days once records age out, and the per-job detail needed for a true historical total
-    doesn't exist anywhere else. See GET /api/lifetime-stats for the separate, actually-permanent
-    counters (data['lifetime_stats'], see _record_lifetime_funnel_stats()) tracking Reviewed/
-    Presented/Rejected-by-reason going forward from 2026-09-28.
-
-    'screened' matches the frontend's own Screened-tab filter (renderJobs()) plus the 30-day
-    window: evaluated_at set and within the last 30 days, remote_status remote/hybrid,
-    software_status relevant, no exclusion_reason.
-
-    'applied' and 'interviewed' are sourced from disk (list_applications() + list_interviews()),
-    filtered to generated_at within the last 30 days. 'applied' is deliberately the union of both
-    lists (an interviewed job WAS applied to first) — same union pattern renderJobs() already
-    uses for its own appliedJobIds exclusion set.
-    """
-    data = load_data()
-    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
-
-    screened = 0
-    for j in data.get('jobs', []):
-        evaluated_at = j.get('evaluated_at')
-        if not evaluated_at:
-            continue
-        try:
-            evaluated_dt = datetime.fromisoformat(evaluated_at)
-        except ValueError:
-            continue
-        if evaluated_dt < cutoff:
-            continue
-        if (j.get('remote_status') in ('remote', 'hybrid')
-                and j.get('software_status') == 'relevant'
-                and not j.get('exclusion_reason')):
-            screened += 1
-
-    def _within_30_days(entry):
-        dt = _parse_application_generated_at(entry.get('generated_at', ''))
-        return dt is not None and dt >= cutoff
-
-    interviews_count = sum(1 for e in list_interviews() if _within_30_days(e))
-    applied = sum(1 for e in list_applications() if _within_30_days(e)) + interviews_count
-    return jsonify({'screened': screened, 'applied': applied, 'interviewed': interviews_count})
-
-
 @app.route('/api/lifetime-stats', methods=['GET'])
 def api_get_lifetime_stats():
     """
@@ -6867,6 +6871,12 @@ def save_application_docs(job: dict, docs: dict, job_description: str = '', sett
         'audit_model':      docs.get('audit_model_key', ''),
         'audit_total_rules':    len(audit_rule_results),
         'audit_violated_count': sum(1 for r in audit_rule_results if r.get('violated')),
+        # 'error' (2026-12-23) is what finally distinguishes "the audit genuinely found zero
+        # violations" from "the audit call itself failed" — both used to produce the exact same
+        # audit_total_rules: 0 with nothing anywhere pointing at the difference. See
+        # audit_cover_letter()'s own docstring for the real bug (every Fable-audited generation
+        # silently skipping its rewrite pass) this was built to make visible instead of silent.
+        'audit_error':     docs.get('audit_error', ''),
         'quality_rating':  quality_rating,
         'token_usage':     {
             'generation':         docs.get('usage', {}),

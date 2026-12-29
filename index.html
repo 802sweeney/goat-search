@@ -806,6 +806,14 @@
         usable job description). Paste the full description below, then click
         <strong>Save &amp; Re-check</strong> to update it.
       </div>
+      <!-- Exclusion explanation (2026-12-23, user-specified) — shown whenever this job has
+           exclusion_reason set, so the reason is visible right here instead of only on the
+           Excluded tab's list view. -->
+      <div id="preview-exclusion-wrap" style="display:none;background:var(--yellow-dim);border:1px solid var(--yellow);border-radius:6px;padding:10px 12px;font-size:12px;color:var(--text);line-height:1.5">
+        <div style="font-weight:600;margin-bottom:4px">⚠ Excluded — <span id="preview-exclusion-reason"></span></div>
+        <div id="preview-exclusion-reasoning" style="color:var(--muted)"></div>
+        <div id="preview-exclusion-actions" style="margin-top:8px"></div>
+      </div>
       <!-- Job description -->
       <div>
         <div class="modal-label">Job description <span id="preview-jd-words" style="font-weight:400;color:var(--muted)"></span></div>
@@ -903,6 +911,19 @@
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
         <div style="color:var(--green);font-weight:600">✓ Documents generated</div>
         <span style="font-size:11px;color:var(--muted)" id="result-tokens"></span>
+      </div>
+
+      <!-- Audit failure warning (2026-12-23) — distinguishes "the rewrite pass genuinely found
+           zero violations" from "the rewrite pass never actually ran," which used to look
+           identical (audit_total_rules: 0 either way). See audit_cover_letter()'s docstring in
+           job_checker.py for the real bug this exists to surface: every generation that randomly
+           selected Fable 5 as the audit model silently skipped its rewrite pass entirely, with no
+           visible error anywhere except a server.log print. Deliberately doesn't name which model
+           was selected, to keep the Sonnet-vs-Fable A/B test blind the same way the rest of this
+           page already is. -->
+      <div id="result-audit-error-block" style="display:none;background:var(--red-dim);border:1px solid var(--red);border-radius:6px;padding:10px 12px;font-size:12px;color:var(--text);line-height:1.5">
+        <div style="font-weight:600;margin-bottom:4px">⚠ Cover letter audit/rewrite pass failed</div>
+        <div>This cover letter was NOT reviewed before saving — it's the raw first draft, unchecked against your writing rules. Error: <span id="result-audit-error-text" style="color:var(--muted)"></span></div>
       </div>
 
       <!-- Primary action — the filled Google Doc already has the cover letter and resume, so
@@ -1127,25 +1148,14 @@
     </div>
 
     <div style="margin-bottom:28px">
-      <div class="section-title" style="margin-bottom:4px;font-size:14px">Job Funnel — Last 30 Days</div>
-      <p style="color:var(--muted);font-size:12px;margin-bottom:10px;line-height:1.5">
-        Screened, Applied, and Interviewed all counted within the same 30-day window, so the
-        stages are directly comparable. A job that made it all the way to Interviewing still
-        counts toward Screened and Applied here, not just its current stage. This can't show a
-        true lifetime total — see Lifetime Stats below for the permanent counters instead.
-      </p>
-      <div id="job-funnel-sankey"></div>
-    </div>
-
-    <div style="margin-bottom:28px">
       <div class="section-title" style="margin-bottom:4px;font-size:14px">Lifetime Stats</div>
       <p style="color:var(--muted);font-size:12px;margin-bottom:10px;line-height:1.5">
-        Permanent counters, tracked going forward from when this was added (2026-09-28) — unlike
-        the 30-day funnel above, these never age out. Reviewed/Presented/Rejected only cover the
-        automated sweeps (the overwhelming majority of real volume); manually captured or
-        ad-hoc-added jobs aren't counted here. There's no way to recover accurate totals from
-        before this existed — job records get purged after 30 days, and that's the only place
-        this detail ever lived.
+        Permanent counters, tracked going forward from when this was added (2026-09-28) — these
+        never age out, unlike data['jobs'] itself (purged after 30 days). Reviewed/Presented/
+        Rejected only cover the automated sweeps (the overwhelming majority of real volume);
+        manually captured or ad-hoc-added jobs aren't counted here. Applied/Interviewed are true
+        all-time totals (disk-based, never purged). There's no way to recover accurate
+        Reviewed/Presented/Rejected totals from before this existed.
       </p>
       <div id="lifetime-stats"></div>
     </div>
@@ -1902,10 +1912,12 @@ async function renderRoute() {
                        // generation feedback in the background, not just from this page itself
   } else if (area === 'data') {
     document.getElementById('page-data').classList.add('active');
-    await Promise.all([loadJobFunnel(), loadLifetimeStats(), loadCosts(), loadApplicationTokenTrend()]); // fetched fresh on
-                        // every visit, same reasoning as To Do — all four change in the
-                        // background any time a job gets
-                        // classified/rated/generated, not just from actions taken on this page
+    // Fetched fresh on every visit, same reasoning as To Do — all three change in the background
+    // any time a job gets classified/rated/generated, not just from actions taken on this page.
+    // Job Funnel (the 30-day Sankey) was removed 2026-12-29, user-specified: "I'm only
+    // interested in tracking and visualizing lifetime stats" — Lifetime Stats below already
+    // covers Applied/Interviewed as true all-time totals, which is what the user actually wants.
+    await Promise.all([loadLifetimeStats(), loadCosts(), loadApplicationTokenTrend()]);
   } else if (area === 'settings') {
     document.getElementById('page-settings').classList.add('active');
     switchSettingsSubTab(parts[1] || 'general');
@@ -2294,101 +2306,11 @@ async function completeTodoItem(checkbox) {
 }
 
 // ─────────────────────────────────────────────
-// Data area — job pipeline funnel (2026-09-28), a hand-rolled SVG Sankey diagram (no charting
-// library — this app has zero external script dependencies by design; the diagram's topology is
-// fixed and small enough — 5 nodes, 4 flows — that a purpose-built renderer is simpler than
-// pulling in a general-purpose one). Fetched fresh on every visit, same reasoning as Costs below.
+// Data area — Lifetime Stats, Costs, token trend. The 30-day Job Funnel Sankey diagram that used
+// to live here was removed 2026-12-29, user-specified: "I don't need last 30 days data at all,
+// I'm only interested in tracking and visualizing lifetime stats" — Lifetime Stats below already
+// covers Applied/Interviewed as true all-time totals, which is the number that actually matters.
 // ─────────────────────────────────────────────
-
-async function loadJobFunnel() {
-  const counts = await api('/api/job-funnel').catch(() => ({ screened: 0, applied: 0, interviewed: 0 }));
-  renderJobFunnelSankey(counts);
-}
-
-// Builds a smooth ribbon path between a vertical span [y1a,y1b] at x1 and [y2a,y2b] at x2 — the
-// standard Sankey-ribbon technique: two mirrored cubic-bezier curves (top and bottom edges) with
-// control points at the horizontal midpoint, closed into a filled quadrilateral.
-function sankeyRibbonPath(x1, y1a, y1b, x2, y2a, y2b) {
-  const midX = (x1 + x2) / 2;
-  return `M ${x1} ${y1a} C ${midX} ${y1a}, ${midX} ${y2a}, ${x2} ${y2a} `
-       + `L ${x2} ${y2b} C ${midX} ${y2b}, ${midX} ${y1b}, ${x1} ${y1b} Z`;
-}
-
-function renderJobFunnelSankey(counts) {
-  const container = document.getElementById('job-funnel-sankey');
-  const screened = counts.screened || 0;
-  const applied = Math.min(counts.applied || 0, screened);
-  const interviewed = Math.min(counts.interviewed || 0, applied);
-
-  if (!screened) {
-    container.innerHTML = `
-      <div class="empty">
-        <div class="empty-icon">📊</div>
-        <div class="empty-title">No screened jobs yet</div>
-        <div class="empty-desc">Shows up here once jobs start moving through Screened → Applied → Interviewed.</div>
-      </div>`;
-    return;
-  }
-
-  const notApplied = screened - applied;
-  const notInterviewed = applied - interviewed;
-
-  const W = 760, H = 340, topPad = 24, nodeW = 150, stackGap = 6;
-  const colX = [30, 305, 580];
-  const pxPerUnit = (H - topPad * 2) / screened;
-
-  const screenedH = screened * pxPerUnit;
-  const appliedH = applied * pxPerUnit;
-  const notAppliedH = notApplied * pxPerUnit;
-  const interviewedH = interviewed * pxPerUnit;
-  const notInterviewedH = notInterviewed * pxPerUnit;
-
-  // Every column's stack starts at the same y — a single source node splits into two
-  // proportional bands matching the two ribbons leaving it (or one column just has one node).
-  const y0 = topPad;
-  const appliedY1 = y0 + appliedH;
-  const notAppliedY0 = appliedY1 + (notApplied > 0 ? stackGap : 0);
-  const interviewedY1 = y0 + interviewedH;
-  const notInterviewedY0 = interviewedY1 + (notInterviewed > 0 ? stackGap : 0);
-
-  const nodes = [];
-  const labels = [];
-  const ribbons = [];
-
-  const addNode = (x, y, h, label, count, fill, textColor) => {
-    if (h <= 0) return;
-    nodes.push(`<rect x="${x}" y="${y.toFixed(1)}" width="${nodeW}" height="${h.toFixed(1)}" rx="4" fill="${fill}" />`);
-    labels.push(`<text x="${x + nodeW / 2}" y="${(y + h / 2).toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-size="12" fill="${textColor}" font-weight="600">${escHtml(label)} (${count.toLocaleString()})</text>`);
-  };
-
-  addNode(colX[0], y0, screenedH, 'Screened', screened, 'var(--accent)', 'var(--bg)');
-  addNode(colX[1], y0, appliedH, 'Applied', applied, 'var(--green)', 'var(--bg)');
-  addNode(colX[1], notAppliedY0, notAppliedH, 'Not applied', notApplied, 'var(--border)', 'var(--text)');
-  addNode(colX[2], y0, interviewedH, 'Interviewed', interviewed, 'var(--yellow)', 'var(--bg)');
-  addNode(colX[2], notInterviewedY0, notInterviewedH, 'Not interviewed', notInterviewed, 'var(--border)', 'var(--text)');
-
-  if (appliedH > 0) {
-    ribbons.push(`<path d="${sankeyRibbonPath(colX[0] + nodeW, y0, y0 + appliedH, colX[1], y0, appliedY1)}" fill="var(--green)" opacity="0.25" />`);
-  }
-  if (notAppliedH > 0) {
-    ribbons.push(`<path d="${sankeyRibbonPath(colX[0] + nodeW, y0 + appliedH, screenedH + y0, colX[1], notAppliedY0, notAppliedY0 + notAppliedH)}" fill="var(--border)" opacity="0.4" />`);
-  }
-  if (interviewedH > 0) {
-    ribbons.push(`<path d="${sankeyRibbonPath(colX[1] + nodeW, y0, y0 + interviewedH, colX[2], y0, interviewedY1)}" fill="var(--yellow)" opacity="0.3" />`);
-  }
-  if (notInterviewedH > 0) {
-    ribbons.push(`<path d="${sankeyRibbonPath(colX[1] + nodeW, y0 + interviewedH, appliedH + y0, colX[2], notInterviewedY0, notInterviewedY0 + notInterviewedH)}" fill="var(--border)" opacity="0.4" />`);
-  }
-
-  container.innerHTML = `
-    <div class="table-scroll">
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:760px;height:auto;display:block">
-        ${ribbons.join('')}
-        ${nodes.join('')}
-        ${labels.join('')}
-      </svg>
-    </div>`;
-}
 
 async function loadApplicationTokenTrend() {
   const points = await api('/api/metrics/application-tokens').catch(() => []);
@@ -3568,6 +3490,44 @@ async function restoreJob(jobId) {
   renderJobs();
 }
 
+// Job detail page equivalents of reevaluateJob()/trackJob()/restoreJob() above (2026-12-23) —
+// same routes, same outcome, but refresh via loadJobDetail() so this specific page's exclusion
+// banner (and the rest of the preview, if the verdict flips) updates in place instead of only
+// the Jobs list the user isn't necessarily looking at.
+async function reevaluateJobDetail(btn, jobId) {
+  btn.disabled = true;
+  btn.textContent = 'Re-evaluating…';
+  try {
+    await api(`/api/jobs/${jobId}/reevaluate`, { method: 'POST' });
+    state.jobs = await api('/api/jobs');
+    await loadJobDetail(jobId);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'Re-evaluate';
+    alert(e.message || 'Re-evaluation failed');
+  }
+}
+
+async function trackJobDetail(btn, jobId) {
+  btn.disabled = true;
+  btn.textContent = 'Tracking…';
+  try {
+    await api(`/api/jobs/${jobId}/track`, { method: 'POST' });
+    state.jobs = await api('/api/jobs');
+    await loadJobDetail(jobId);
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = 'Track anyway';
+    alert(e.message || 'Failed to track job');
+  }
+}
+
+async function restoreJobDetail(jobId) {
+  await api(`/api/jobs/${jobId}/restore`, { method: 'POST' });
+  state.jobs = await api('/api/jobs');
+  await loadJobDetail(jobId);
+}
+
 async function rejectJob(jobId) {
   if (!confirm('Reject this job? It will be removed from your tracked list.')) return;
   await api(`/api/jobs/${jobId}`, { method: 'DELETE' });
@@ -4126,6 +4086,31 @@ async function loadJobDetail(jobId) {
   const needsReview = !!_applyJob && _applyJob.jd_fetch_status !== 'ok' && _applyJob.jd_fetch_status !== 'manual';
   document.getElementById('preview-needs-review').style.display = needsReview ? 'block' : 'none';
   document.getElementById('btn-reclassify').style.display = needsReview ? 'inline-flex' : 'none';
+
+  // Exclusion explanation — same EXCLUDE_REASON_LABELS/reasoning fields and Re-evaluate/Track
+  // anyway/Restore to Found actions the Excluded tab's list already shows
+  // (renderExcludedJobsList()), just surfaced here too so opening a specific excluded job's
+  // detail page explains itself and lets you act on it without needing to go find it in that
+  // list. Uses *Detail() wrapper handlers (below) rather than the list's own
+  // reevaluateJob()/trackJob() — those refresh via renderJobs(), which wouldn't update this page.
+  const exclusionWrap = document.getElementById('preview-exclusion-wrap');
+  if (_applyJob?.exclusion_reason) {
+    document.getElementById('preview-exclusion-reason').textContent =
+      EXCLUDE_REASON_LABELS[_applyJob.exclusion_reason] || _applyJob.exclusion_reason;
+    document.getElementById('preview-exclusion-reasoning').textContent = _applyJob.exclusion_reasoning || '';
+    const actionsEl = document.getElementById('preview-exclusion-actions');
+    if (_applyJob.exclusion_reason === 'not_remote' || _applyJob.exclusion_reason === 'not_software') {
+      actionsEl.innerHTML = _applyJob.reevaluate_failed
+        ? `<button class="btn btn-primary btn-sm" title="Sonnet already looked and still disagrees — force this job into Screened anyway" onclick="trackJobDetail(this, '${_applyJob.id}')">Track anyway</button>`
+        : `<button class="btn btn-primary btn-sm" title="Ask Sonnet to double-check this verdict" onclick="reevaluateJobDetail(this, '${_applyJob.id}')">Re-evaluate</button>`;
+    } else {
+      actionsEl.innerHTML = `<button class="btn btn-ghost btn-sm" title="Send back to Found for another look" onclick="restoreJobDetail('${_applyJob.id}')">Restore to Found</button>`;
+    }
+    exclusionWrap.style.display = '';
+  } else {
+    exclusionWrap.style.display = 'none';
+  }
+
   renderFitRating(_applyJob);
 
   // Ad-hoc: skip API calls, go straight to preview with empty JD
@@ -4434,6 +4419,16 @@ async function loadApplicationDetail(appId) {
     document.getElementById('application-detail-breadcrumb').textContent = `${app.company_name}, ${app.title}`;
     renderFitRatingInto('application-fit-rating-wrap', 'application-fit-rating', app.fit_rating, app.fit_reasoning);
     renderRatingStars(app.quality_rating);
+
+    // Audit failure warning — see the HTML comment above #result-audit-error-block for why this
+    // exists (audit_error is '' on a real success/clean pass, the exception message on failure).
+    const auditErrorBlock = document.getElementById('result-audit-error-block');
+    if (app.audit_error) {
+      document.getElementById('result-audit-error-text').textContent = app.audit_error;
+      auditErrorBlock.style.display = '';
+    } else {
+      auditErrorBlock.style.display = 'none';
+    }
 
     populateContact(app.contact);
     const feedback = app.feedback || '';
